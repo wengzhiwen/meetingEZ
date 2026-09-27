@@ -6,10 +6,9 @@
 
 ```text
 浏览器音频采集
-  -> 两路 WebRTC
-  -> OpenAI Realtime Translation
-  -> 第 0 路 input transcript 渲染原文
-  -> 两路 output transcript 渲染两种目标语言
+  -> 1 路 Realtime Transcription WebRTC -> 权威原文
+  -> 双语模式：2 路 Realtime Translation WebRTC -> 两种目标语言
+  -> 单语模式：不创建 Translation session
 ```
 
 ## 当前数据流
@@ -43,11 +42,16 @@
 
 这条链路只负责 UI，不参与转写上行。
 
-### 3. Realtime Translation 连接
+### 3. Realtime 转写与翻译连接
+
+权威原文由 [`app/static/js/realtime-transcription.js`](/home/wengzhiwen/meetingEZ/app/static/js/realtime-transcription.js)
+管理：请求 `/api/realtime-session`，创建 `type: "transcription"` 的 WebRTC 会话，
+消费 `conversation.item.input_audio_transcription.delta/completed` 事件。会话携带项目
+`prompt`、已确认术语和人员名 `keywords`、语言提示。
 
 前端类：[`app/static/js/realtime-translation.js`](/home/wengzhiwen/meetingEZ/app/static/js/realtime-translation.js)
 
-流程：
+双语模式的翻译流程：
 
 1. 为第一语言和第二语言分别请求后端 `/api/realtime-translation-session`
 2. 获取两个 `client secret`
@@ -70,17 +74,20 @@ Translation session 的 `audio.input.transcription` **只接受 `model` 一个�
 
 ## 前端状态机
 
-前端分别维护 input/output 当前流；事件可能没有 `item_id`，因此使用 `item_id`、`response_id` 或本地流序号聚合，以 done/completed 或 1.5 秒静音超时完成分段。
+Translation 前端分别维护 input/output 当前流；事件可能没有 `item_id`，
+因此使用 `item_id`、`response_id` 或本地流序号聚合，以 done/completed 或
+2.2 秒静音超时完成分段。独立 transcription 则按 `item_id` 维护 live/final 状态。
 
-## 翻译链路
+## 转写与翻译链路
 
-- 页面固定创建两个 `RealtimeTranslation` 会话，分别以第一语言和第二语言为目标语言。
-- 第 0 路会话的 `session.input_transcript.*` 同时作为权威混合原文，进入左栏。
+- 页面始终创建一个 `RealtimeTranscription` 会话，它是唯一权威原文源。
+- 双语模式创建两个 `RealtimeTranslation` 会话；单语模式不创建。
 - 两路 `session.output_transcript.*` 分别进入右侧两个目标语言栏。
 - 后端通过 `/api/realtime-translation-session` 签发 translation client secret。
 - 前端通过 `/v1/realtime/translations/calls` 建立 WebRTC 连接。
-- 消费 `session.input_transcript.delta`、`session.output_transcript.delta` 及其 done/completed 变体。
-- 事件不保证有 `item_id`，因此按当前流累积，以 done 或 1.5 秒静音兜底完成分段。
+- Translation 的 input transcript 仅用于链路内部，不再写入原文栏。
+- Translation 事件不保证有 `item_id`，因此按当前流累积，以 done 或 2.2 秒静音兜底完成分段。
+- 结束会议时，transcription 提交末尾 turn，translation 发送 `session.close`，并在断开前等待最终事件。
 - 三栏独立分段、独立打时间标签、独立滚动；原文栏可隐藏。由于会议音频是混合流，没有说话人音轨边界，该模式不做说话人分离，也不在前端按脚本文字过滤原文。
 
 ## 当前 UI 架构
@@ -158,7 +165,8 @@ Translation session 的 `audio.input.transcription` **只接受 `model` 一个�
 
 ## 术语校正后置链路
 
-realtime 层注入不了术语表，所以三栏字幕（原文 + 两栏译文）统一走一条后置文本校正：
+独立 transcription session 已直接接收术语 keywords；Translation session 不接受
+这些字段，因此定格的原文和译文仍统一经过后置文本校正作为兜底：
 
 ```
 realtime 条目定格

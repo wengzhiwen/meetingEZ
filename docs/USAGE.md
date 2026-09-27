@@ -22,12 +22,16 @@ python run.py
   配置后启用登录页；为空则直接进入应用。
 - `TRANSCRIPTION_MODEL`
   实时原文转写模型，默认 `gpt-live-transcribe`。
+- `TRANSCRIPTION_DELAY`
+  实时转写延迟/准确率档位，默认 `medium`。
 - `REALTIME_TRANSLATION_MODEL`
   实时翻译模型，默认 `gpt-realtime-translate`。
 - `REALTIME_TRANSLATION_INPUT_MODEL`
   Realtime Translation 的输入转写模型，默认 `gpt-live-transcribe`。
 - `OPENAI_ASR_MODEL`
   离线文件转写模型，默认 `gpt-transcribe`。
+- `OPENAI_ASR_MAX_RETRIES`
+  离线 ASR 对超时、429 和 5xx 的重试次数，默认 `3`。
 - `ASR_CHUNK_SECONDS`
   离线转写分块时长，默认 120 秒。越小时间戳越细、请求越多。
 
@@ -84,8 +88,11 @@ python run.py
 
 实时翻译过程中：
 
-- 原始语音通过第 0 路 session 的 input transcript 进入原文栏
-- 两路 output transcript 分别进入第一语言、第二语言栏
+- 独立 `gpt-live-transcribe` session 的 transcript 进入原文栏，是唯一权威原文
+- 双语模式下，两路 Translation output transcript 分别进入第一语言、第二语言栏
+- 单语模式下仅运行原文转写，不创建 Translation session
+- 双语模式为了让权威原文获得项目背景和术语提示，会比旧的两路
+  Translation 架构多运行一路 `gpt-live-transcribe`，需要纳入使用成本评估
 - 收到 delta 后逐字更新，收到 done/completed 后写入最终字幕
 - 本地 ASR 每约 500ms 流式发送一包音频；请求期间的新音频会排队续发，积压时自动合并较大音频包追赶进度。字幕会把最多 6 个短服务分段缓冲到约 64 字后再定格，并修复分段边界的重叠字和词中断句
 - 本地 ASR 会把「主要语言/第二语言」以 `language` / `secondary_language`（Qwen3-ASR 英文语言名，如 `Japanese`）query 参数随 `/api/start` 下发，供服务端锁定转写语言，避免纯自动检测把日语等整段错检成英语；旧版服务端会忽略这两个参数
@@ -200,9 +207,10 @@ python run.py
 
 ### 连续讲话为什么以前会卡到说完才出字？
 
-当前默认实时模型为 `gpt-live-transcribe`，并发送 `delay: "low"` 获取低延迟流式 transcript deltas。
-不发送 `turn_detection`。`delay` 可选 `minimal` / `low` / `medium` / `high` / `xhigh`，
-值越低首个 delta 越快、准确率略降。
+当前默认实时模型为 `gpt-live-transcribe`，并发送 `delay: "medium"`
+平衡会议字幕延迟和准确率。不发送 `turn_detection`，由浏览器侧能量 VAD
+在静音后发送 `input_audio_buffer.commit`。`delay` 可选
+`minimal` / `low` / `medium` / `high` / `xhigh`，值越低首个 delta 越快、准确率略降。
 
 ## 浏览器要求
 

@@ -15,8 +15,8 @@
 - Web 应用入口是 Flask：`run.py` -> `app/__init__.py` -> `app/routes.py`。
 - 控制台入口是 `/`，实时转写页是 `/realtime`。
 - 全系统只用 OpenAI 一家模型供应商。OpenRouter、智谱、VibeVoice 的代码已于 2026-07-31 全部删除，不要重新引入。
-- Web 实时页一场会议开 2 路 translation session；第 0 路的 input_transcript 兼任权威原文。
-- 实时翻译模型是 `gpt-realtime-translate`；术语表由 `/api/refine-transcript` 后置校正补（默认 `gpt-5.6-luna`）。
+- Web 实时页始终开 1 路 transcription session 作为权威原文；双语模式再开 2 路 translation session，单语模式不开。
+- 实时翻译模型是 `gpt-realtime-translate`；独立转写直接接收 keywords，Translation 内部转写和译文由 `/api/refine-transcript` 后置校正补（默认 `gpt-5.6-luna`）。
 - Realtime client secret 由后端 `/api/realtime-session` 和 `/api/realtime-translation-session` 签发。
 - 前端不保存 OpenAI 标准 API Key。
 - 离线会议处理由 `meeting_agent` CLI 完成，ASR 用 `gpt-transcribe`（`/v1/audio/transcriptions`）。
@@ -54,13 +54,13 @@ python3 -m py_compile app/routes.py
 - 同步检查 `TRANSCRIPTION_MODEL` 默认值、前端默认 model、`env.example` 和当前文档。
 - 保持 session 类型为 `transcription`，不要改成对话模式。
 - 保持后端签发 client secret，不要把 API Key 暴露给浏览器。
-- 当前 Realtime 关键配置是 24kHz PCM、`near_field` noise reduction、`delay: "low"`。
+- 当前 Realtime 关键配置是 24kHz PCM、`near_field` noise reduction、`delay: "medium"`。
 - 不发送 `turn_detection`；不要发送 `server_vad` 或对话模式的 `semantic_vad`。
 - 事件处理围绕 `conversation.item.input_audio_transcription.delta` 和 `completed`。
 - `prompt` / `keywords` / `languages` 只有 `gpt-live-transcribe` 支持，按
   `_supports_transcription_context()` 做能力门控，不要无差别下发。
 - translation session 只接受 `audio.input.transcription.model`，其他上下文字段会
-  400 `unknown_parameter`。术语表注入不走 realtime，走 `/api/refine-transcript` 后置文本校正。
+  400 `unknown_parameter`。权威原文的术语走独立 transcription keywords；Translation 仍走 `/api/refine-transcript` 后置校正。
 - 改字幕定格逻辑时记得同步 `enqueueRefine()` 的调用点，漏掉就等于那条字幕不做术语校正。
 
 ## 修改离线 Agent 时

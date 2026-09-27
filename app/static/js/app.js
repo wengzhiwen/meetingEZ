@@ -1,4 +1,4 @@
-console.log('app.js loaded, build: 20260816a');
+console.log('app.js loaded, build: 20260926a');
 // MeetingEZ - 基于 OpenAI Realtime API (WebRTC) 的实时转写
 // API Key 由后端从环境变量读取，前端不接触
 
@@ -19,8 +19,9 @@ const HIDE_BEFORE_KEY = 'meetingEZ_hideBefore';
 let originalTranscriptVisible = true;
 
 let realtimeTranslationClients = [];
-// 术语校正队列：realtime session（无论转写还是翻译）都注入不了术语表，所以定格后的
-// 条目排队交给便宜的文本模型按术语表纠错，回来再原位替换。见 flushRefineQueue()。
+let realtimeTranscriptionClient = null;
+// 独立 transcription session 会直接接收术语；Translation session 的输入转写和译文
+// 仍需后置校正，所以定格条目也会进入 refine 队列。见 flushRefineQueue()。
 let refineQueue = [];
 let refineTimer = null;
 let refineInFlight = 0;
@@ -248,15 +249,16 @@ function updateEngineInfoCard() {
         if (translateCard.name) translateCard.name.textContent = enabled ? (getSetting(LOCAL_TRANSLATE_MODEL_KEY) || '未配置模型') : '未启用';
         if (translateCard.meta) translateCard.meta.textContent = enabled ? '逐段后置翻译（非实时）' : '勾选「启用本地翻译」后填写端点';
     } else {
-        const info = modelInfoData.realtime_translation || {};
+        const info = modelInfoData.transcription || {};
+        const translationInfo = modelInfoData.realtime_translation || {};
         if (engineCard.purpose) engineCard.purpose.textContent = '实时转写';
         if (engineCard.api) engineCard.api.textContent = info.api || '';
-        if (engineCard.name) engineCard.name.textContent = info.input_model || '';
-        if (engineCard.meta) engineCard.meta.textContent = '权威源：第 0 路 session.input_transcript';
+        if (engineCard.name) engineCard.name.textContent = info.model || '';
+        if (engineCard.meta) engineCard.meta.textContent = '权威原文：独立 transcription session';
 
         if (translateCard.purpose) translateCard.purpose.textContent = '实时翻译';
-        if (translateCard.api) translateCard.api.textContent = info.api || '';
-        if (translateCard.name) translateCard.name.textContent = info.model || '';
+        if (translateCard.api) translateCard.api.textContent = translationInfo.api || '';
+        if (translateCard.name) translateCard.name.textContent = translationInfo.model || '';
         if (translateCard.meta) translateCard.meta.textContent = '双目标语言实时输出';
     }
 }
@@ -1067,8 +1069,15 @@ async function startMeeting() {
     try {
         showLoading('正在初始化会议...');
 
-        // 先验证两个目标语言再申请音频权限，避免没有可用 session 却进入假成功状态。
-        const languageSelection = getRealtimeTranslationLanguageSelection();
+        // 单主语言会议只开权威转写；双语会议才要求两个不同的翻译目标语言。
+        const isBilingualMeeting = getLanguageMode() === 'bilingual';
+        const languageSelection = isBilingualMeeting
+            ? getRealtimeTranslationLanguageSelection()
+            : null;
+        if (!isBilingualMeeting) {
+            realtimeTranslationTargetLanguages = [];
+            updateRealtimeTranslationSplitHeaders();
+        }
 
         if (selectedAudioSource === 'tab') {
             try {
@@ -1161,13 +1170,20 @@ async function startMeeting() {
         meetingStartedAt = Date.now();
         await loadWorkspaceContextPack({ silent: true });
         resetRefineQueue();
-        // 转写引擎分支：本地 Qwen3-ASR 直连，或默认的 OpenAI Realtime Translation。
+        // 转写引擎分支：本地 Qwen3-ASR 直连，或 OpenAI Realtime Transcription。
         if (selectedAsrEngine === 'local') {
             await startLocalAsrPipeline(mediaStream);
         } else {
-            // 只开 2 路翻译 session：第 0 路兼任权威源转写来源（session.input_transcript
-            // 自带源语言转写且自动检测语言）。术语表由定格后的文本校正兜底，见 refineQueue。
-            await initRealtimeTranslationConnections(languageSelection);
+            // 独立 gpt-live-transcribe 是唯一权威原文；Translation session 只负责译文。
+            // 这样原文可以获得 prompt/keywords/languages/delay，不再依赖某一路翻译连接。
+            await initRealtimeTranscriptionConnection();
+            if (languageSelection) {
+                await initRealtimeTranslationConnections(languageSelection);
+            } else {
+                [betaPaneLang1, betaPaneLang2].forEach((pane) => {
+                    if (pane) pane.style.display = 'none';
+                });
+            }
         }
 
         isConnected = true;
@@ -1643,6 +1659,9 @@ async function initRealtimeTranslationConnections(languageSelection = null) {
     resetRealtimePaneLiveMap();
     currentStreamingTextMap.primary = '';
     realtimeTranslationTargetLanguages = [primaryLang, secondaryLang];
+    [betaPaneLang1, betaPaneLang2].forEach((pane) => {
+        if (pane) pane.style.display = '';
+    });
     updateRealtimeTranslationSplitHeaders();
     enableSplitView(true);
     const targets = realtimeTranslationTargetLanguages.map((language) => ({
@@ -1650,10 +1669,7 @@ async function initRealtimeTranslationConnections(languageSelection = null) {
         label: `译为 ${language}`
     }));
 
-    const connectTasks = targets.map(async (target, clientIndex) => {
-        // 第 0 路（目标=第一语言）兼任权威源转写来源：其 session.input_transcript 自带
-        // 源语言转写且自动检测语言（处理中日语码切换），喂给原文 pane，省去额外转写 session。
-        const isSourceAuthority = clientIndex === 0;
+    const connectTasks = targets.map(async (target) => {
         const client = new RealtimeTranslationClass({
             targetLanguage: target.language,
             label: target.label,
@@ -1663,15 +1679,6 @@ async function initRealtimeTranslationConnections(languageSelection = null) {
             },
             onDisconnected: () => {
                 console.log(`Realtime Translation disconnected: ${target.language}`);
-            },
-            onInputDelta: (delta, client, itemId, liveText) => {
-                if (!isSourceAuthority || !delta) return;
-                realtimePaneLiveMap.primary.original = liveText || '';
-                scheduleDisplayUpdate('primary');
-            },
-            onInputDone: (payload) => {
-                if (!isSourceAuthority) return;
-                commitRealtimeInputTranscript(payload);
             },
             onOutputDelta: (delta, client, itemId, liveText) => {
                 if (!delta) return;
@@ -1692,19 +1699,50 @@ async function initRealtimeTranslationConnections(languageSelection = null) {
 
     const results = await Promise.allSettled(connectTasks);
     const failures = results.filter(result => result.status === 'rejected');
-    if (results[0]?.status === 'rejected') {
-        // 第 0 路兼任原文来源，它连不上就没有原文了。
-        throw new Error(`原文转写会话连接失败: ${results[0].reason?.message || results[0].reason}`);
-    }
     if (failures.length) {
         console.warn('Realtime Translation 部分连接失败:', failures);
         if (failures.length === targets.length) {
-            throw new Error('Realtime Translation 全部连接失败');
+            showStatus('Realtime Translation 全部连接失败，原文转写继续', 'error');
+            return;
         }
         showStatus(`Realtime Translation ${failures.length} 路连接失败，其余翻译继续`, 'error');
     } else {
         showStatus('Realtime Translation 已连接', 'success');
     }
+}
+
+async function initRealtimeTranscriptionConnection() {
+    const RealtimeTranscriptionClass = window.RealtimeTranscription;
+    if (typeof RealtimeTranscriptionClass !== 'function') {
+        throw new Error('RealtimeTranscription 未正确加载');
+    }
+
+    const primaryLanguage = document.getElementById('primaryLanguage')?.value || 'zh';
+    const secondaryLanguage = (document.getElementById('secondaryLanguage')?.value || '').trim();
+    const languages = [primaryLanguage, secondaryLanguage].filter(Boolean);
+    realtimeTranscriptionClient = new RealtimeTranscriptionClass({
+        languages,
+        prompt: currentContextPack?.realtimePrompt || '',
+        keywords: buildRealtimeKeywords(),
+        onTranscriptDelta: (_delta, _itemId, liveText) => {
+            realtimePaneLiveMap.primary.original = liveText || '';
+            scheduleDisplayUpdate('primary');
+        },
+        onTranscriptComplete: (transcript, itemId) => {
+            commitRealtimeInputTranscript({ itemId, transcript });
+        },
+        onConnected: () => {
+            console.log('Realtime authoritative transcription connected');
+        },
+        onDisconnected: () => {
+            console.warn('Realtime authoritative transcription disconnected');
+        },
+        onError: (error) => {
+            console.error('Realtime authoritative transcription error:', error);
+            showStatus(`实时原文转写异常: ${error.message || error}`, 'error');
+        }
+    });
+    await realtimeTranscriptionClient.connect(mediaStream);
 }
 
 function renderRealtimeTranslationBeta() {
@@ -1893,7 +1931,14 @@ async function stopMeeting(options = {}) {
         }
 
         isRecording = false;
-        // 先定格所有未完成的译文 live 条目，再提交原文 live，避免丢失最后半句。
+        // 先通知服务端提交/排空最后一个 turn，再定格仍未收到 done 的本地 live 文本。
+        const realtimeDrainTasks = realtimeTranslationClients.map(client =>
+            typeof client.closeAndDrain === 'function' ? client.closeAndDrain() : Promise.resolve());
+        if (realtimeTranscriptionClient) {
+            realtimeDrainTasks.push(realtimeTranscriptionClient.flushAndWait());
+        }
+        await Promise.allSettled(realtimeDrainTasks);
+
         finalizeAllRealtimeLiveEntries();
         commitRealtimePaneLiveBeforeStop();
 
@@ -1909,6 +1954,10 @@ async function stopMeeting(options = {}) {
 
         realtimeTranslationClients.forEach(client => client.disconnect());
         realtimeTranslationClients = [];
+        if (realtimeTranscriptionClient) {
+            realtimeTranscriptionClient.disconnect();
+            realtimeTranscriptionClient = null;
+        }
 
         stopVolumeMonitor();
 
@@ -3037,10 +3086,9 @@ function initializeAutoScroll() {
 
 // ---- 术语校正后置处理（通过后端 /api/refine-transcript） ----
 //
-// Realtime transcription session 和 Realtime Translation session 都注入不了术语表
-// （translation session 连 keywords 字段都不收，会 400），所以术语准确性靠这条文本
-// 链路补：realtime 结果先直接上屏，条目定格后排队送给便宜的文本模型按术语表纠错，
-// 返回后原位替换。校正失败或超时都不影响已显示的字幕。
+// 独立 Realtime transcription session 已直接注入 keywords；Translation session 连
+// keywords 字段都不收，所以译文仍走这条文本链路。原文也保留一次严格的后置校验，
+// 用于修正模型仍然写错的术语。校正失败或超时不影响已显示字幕。
 
 const REFINE_BATCH_SIZE = 8;
 const REFINE_DEBOUNCE_MS = 1200;

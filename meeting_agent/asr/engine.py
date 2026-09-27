@@ -15,10 +15,12 @@ ASR 引擎 - OpenAI gpt-transcribe（/v1/audio/transcriptions）
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -33,6 +35,8 @@ logger = logging.getLogger("meeting_agent.asr")
 # 句子切分：中英文句末标点 + 换行。保留标点在句尾。
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
 _UNSAFE_STEM_RE = re.compile(r"[^0-9A-Za-z_-]+")
+_DIRECT_UPLOAD_EXTENSIONS = {".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".wav", ".webm"}
+_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
 def _safe_stem(stem: str) -> str:
@@ -51,6 +55,9 @@ class OpenAIASREngine:
         self.asr_model = self.config.settings.openai_asr_model
         self.chunk_seconds = self.config.settings.asr_chunk_seconds
         self.timeout = self.config.settings.openai_asr_timeout
+        self.max_retries = max(0, self.config.settings.openai_asr_max_retries)
+        self.retry_base_seconds = max(
+            0.0, self.config.settings.openai_asr_retry_base_seconds)
         self.context_chars = self.config.settings.asr_context_chars
         self.keywords_limit = self.config.settings.asr_keywords_limit
 
@@ -73,9 +80,15 @@ class OpenAIASREngine:
         progress_file = meeting_dir / TRANSCRIPT_PROGRESS_FILE
         chunks_dir = meeting_dir / ".chunks"
 
-        if transcript_file.exists() and not force:
+        if transcript_file.exists() and not force and not progress_file.exists():
             logger.info("转写结果已存在: %s", transcript_file)
             return self._load_transcript(transcript_file)
+
+        if transcript_file.exists() and progress_file.exists() and not force:
+            logger.warning(
+                "同时发现正式转写和未完成进度，将继续 ASR 并只在全部成功后覆盖正式稿: %s",
+                meeting_dir,
+            )
 
         if force:
             progress_file.unlink(missing_ok=True)
@@ -88,7 +101,9 @@ class OpenAIASREngine:
             languages or "自动检测",
         )
 
-        existing_progress = self._load_progress(progress_file)
+        progress_signature = self._progress_signature(audio_files, base_prompt, keywords,
+                                                      languages)
+        existing_progress = self._load_progress(progress_file, progress_signature)
         if existing_progress:
             logger.info("发现未完成的进度: %d 块", len(existing_progress))
 
@@ -121,6 +136,7 @@ class OpenAIASREngine:
                 base_prompt=base_prompt,
                 keywords=keywords,
                 languages=languages,
+                progress_signature=progress_signature,
             )
 
             if not success:
@@ -135,6 +151,11 @@ class OpenAIASREngine:
             logger.error("转写失败，没有产生任何内容")
             return None
 
+        # 任何音频或分块失败都不能发布正式 transcript.json。成功块已经写入 progress，
+        # 下次重试会复用它们；如果这里仍写正式稿，Scanner/Router 会把缺段稿误判为成功。
+        if not all_success:
+            raise RuntimeError("OpenAI ASR 仅完成部分音频，已保留成功分块，等待重试")
+
         transcript = Transcript(
             meeting_dir=meeting_dir.name,
             audio_files=audio_file_names,
@@ -143,16 +164,23 @@ class OpenAIASREngine:
             created_at=datetime.now(),
             language=(detected_languages[0]
                       if detected_languages else self.config.settings.default_language),
+            asr_model=self.asr_model,
+            asr_metadata={
+                "progress_signature": progress_signature,
+                "languages_hint": languages,
+                "keyword_count": len(keywords),
+                "chunk_seconds": self.chunk_seconds,
+                "timestamps_estimated": True,
+            },
         )
 
         self._save_transcript(transcript_file, transcript)
 
-        if all_success:
-            progress_file.unlink(missing_ok=True)
-            if chunks_dir.exists():
-                import shutil
-                shutil.rmtree(chunks_dir, ignore_errors=True)
-                logger.info("已清理分片缓存: %s", chunks_dir)
+        progress_file.unlink(missing_ok=True)
+        if chunks_dir.exists():
+            import shutil
+            shutil.rmtree(chunks_dir, ignore_errors=True)
+            logger.info("已清理分片缓存: %s", chunks_dir)
 
         logger.info("转写完成: %d 个片段, 总时长 %.2f 秒", len(all_segments), total_duration)
         return transcript
@@ -181,7 +209,8 @@ class OpenAIASREngine:
 
         def push_keyword(value: Optional[str]) -> None:
             keyword = (value or "").strip()
-            if not keyword or len(keywords) >= self.keywords_limit:
+            if (not keyword or len(keywords) >= self.keywords_limit
+                    or any(char in keyword for char in ("<", ">", "\r", "\n"))):
                 return
             dedupe_key = keyword.lower()
             if dedupe_key in seen:
@@ -189,14 +218,39 @@ class OpenAIASREngine:
             seen.add(dedupe_key)
             keywords.append(keyword)
 
+        meeting_languages: list[str] = []
         try:
             from meeting_agent.scanner import MeetingScanner
 
-            people = MeetingScanner(project_config).load_people_config(project_dir)
+            scanner = MeetingScanner(project_config)
+            people = scanner.load_people_config(project_dir)
             for person in (people.people or {}).values():
                 push_keyword(person.name)
+
+            project_meta = scanner.load_project_config(project_dir)
+            if project_meta:
+                if project_meta.name:
+                    prompt_parts.append(f"项目：{project_meta.name}")
+                if project_meta.description:
+                    prompt_parts.append(f"项目说明：{project_meta.description}")
+                for member in project_meta.team:
+                    push_keyword(member.name)
+                    push_keyword(member.nickname)
+
+            meeting_meta = scanner.load_meeting_meta(meeting_dir)
+            if meeting_meta:
+                prompt_parts.append(f"会议：{meeting_meta.title}")
+                if meeting_meta.notes:
+                    prompt_parts.append(f"会议说明：{meeting_meta.notes}")
+                for participant in meeting_meta.participants:
+                    push_keyword(participant)
+                push_keyword(meeting_meta.host)
+                meeting_languages = self._normalize_languages([
+                    meeting_meta.effective_primary_language,
+                    meeting_meta.effective_secondary_language,
+                ])
         except Exception as exc:
-            logger.warning("加载人员配置失败: %s", exc)
+            logger.warning("加载项目/会议 ASR 上下文失败: %s", exc)
 
         try:
             from meeting_agent.glossary import GlossaryManager
@@ -204,7 +258,7 @@ class OpenAIASREngine:
             glossary = GlossaryManager(project_config).load_glossary()
             confirmed = [e for e in glossary.entries if e.confirmed_at]
             # keywords 只收 canonical：别名是已知的识别错误，喂进去会强化错误拼写。
-            for entry in confirmed or glossary.entries:
+            for entry in confirmed:
                 push_keyword(entry.canonical)
         except Exception as exc:
             logger.warning("加载术语表失败: %s", exc)
@@ -228,7 +282,7 @@ class OpenAIASREngine:
         if len(prompt) > 2000:
             prompt = prompt[:1999].rstrip() + "…"
 
-        return prompt, keywords, self._configured_languages()
+        return prompt, keywords, meeting_languages or self._configured_languages()
 
     def _clone_config_for_dir(self, project_dir: Path) -> Config:
         settings = Settings(**self.config.settings.model_dump())
@@ -239,12 +293,21 @@ class OpenAIASREngine:
         raw = (self.config.settings.openai_asr_languages or "").strip()
         if not raw:
             return []
+        return self._normalize_languages(raw.replace("\n", ",").split(","))
+
+    @staticmethod
+    def _normalize_languages(values) -> list[str]:
+        """规范语言提示，同时保留官方支持的 zh-cn/zh-tw/zh-hk。"""
         languages = []
-        for part in raw.replace("\n", ",").split(","):
-            code = part.strip().lower().split("-")[0]
-            if code and code not in languages:
+        for value in values:
+            code = str(value or "").strip().lower().replace("_", "-")
+            if not code:
+                continue
+            if code not in {"zh-cn", "zh-tw", "zh-hk"}:
+                code = code.split("-")[0]
+            if code not in languages:
                 languages.append(code)
-        return languages
+        return languages[:4]
 
     # ---- 分块转写 ----
 
@@ -259,6 +322,7 @@ class OpenAIASREngine:
         base_prompt: str,
         keywords: list[str],
         languages: list[str],
+        progress_signature: str,
     ) -> tuple[list[TranscriptSegment], list[str], bool]:
         """分块转写单个音频文件。块边界尽量落在静音上，避免切断词。"""
         boundaries = self._build_chunk_boundaries(audio_path, duration)
@@ -268,7 +332,8 @@ class OpenAIASREngine:
         chunks_dir.mkdir(parents=True, exist_ok=True)
         # 分片文件名带上音频名和分块长度，避免多音频文件互相覆盖，也避免复用
         # 上一次不同分块长度留下的缓存。
-        chunk_prefix = f"{_safe_stem(audio_path.stem)}_{self.chunk_seconds:g}s"
+        chunk_prefix = (f"{_safe_stem(audio_path.stem)}_{self.chunk_seconds:g}s_"
+                        f"{progress_signature[:12]}")
 
         segments: list[TranscriptSegment] = []
         detected_languages: list[str] = []
@@ -281,8 +346,14 @@ class OpenAIASREngine:
                 result = cached.get("result") or {}
                 logger.info("复用已完成块: %d/%d", idx + 1, total_chunks)
             else:
-                chunk_file = chunks_dir / f"{chunk_prefix}_{idx:04d}.mp3"
-                if not (chunk_file.exists() and chunk_file.stat().st_size > 0):
+                use_original = (idx == 0 and total_chunks == 1
+                                and audio_path.suffix.lower() in _DIRECT_UPLOAD_EXTENSIONS
+                                and audio_path.stat().st_size <= _MAX_UPLOAD_BYTES)
+                chunk_file = (audio_path if use_original else
+                              chunks_dir / f"{chunk_prefix}_{idx:04d}.mp3")
+                if use_original:
+                    logger.info("音频满足单次上传条件，直接使用源文件，避免有损转码")
+                elif not (chunk_file.exists() and chunk_file.stat().st_size > 0):
                     logger.info("处理第 %d/%d 块: %.2f - %.2f 秒", idx + 1, total_chunks,
                                 chunk_start, chunk_end)
                     if not self._split_chunk(audio_path, chunk_file, chunk_start,
@@ -303,8 +374,8 @@ class OpenAIASREngine:
                     all_success = False
                     continue
 
-                self._save_progress(progress_file, audio_path.name, idx, chunk_start,
-                                    chunk_end, result)
+                self._save_progress(progress_file, progress_signature, audio_path.name,
+                                    idx, chunk_start, chunk_end, result)
 
             text = str(result.get("text", "")).strip()
             for lang in result.get("languages") or []:
@@ -444,19 +515,43 @@ class OpenAIASREngine:
         for language in languages:
             data.append(("languages[]", language))
 
-        with open(audio_path, "rb") as f:
-            response = requests.post(
-                endpoint,
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                files={"file": (audio_path.name, f)},
-                data=data,
-                timeout=self.timeout,
-            )
-        response.raise_for_status()
-        result = response.json()
-        if not isinstance(result, dict):
-            raise RuntimeError("OpenAI ASR 返回格式异常")
-        return result
+        last_error: Optional[Exception] = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                with open(audio_path, "rb") as f:
+                    response = requests.post(
+                        endpoint,
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                        files={"file": (audio_path.name, f)},
+                        data=data,
+                        timeout=self.timeout,
+                    )
+                if response.ok:
+                    result = response.json()
+                    if not isinstance(result, dict):
+                        raise RuntimeError("OpenAI ASR 返回格式异常")
+                    return result
+
+                # 4xx 参数/认证错误不可通过重试恢复；限流是例外。
+                response.raise_for_status()
+            except (requests.Timeout, requests.ConnectionError,
+                    requests.HTTPError) as exc:
+                last_error = exc
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                retryable = status is None or status == 429 or status >= 500
+                if not retryable or attempt >= self.max_retries:
+                    raise
+                retry_after = getattr(getattr(exc, "response", None), "headers",
+                                      {}).get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after else 0.0
+                except (TypeError, ValueError):
+                    delay = 0.0
+                delay = max(delay, self.retry_base_seconds * (2**attempt))
+                logger.warning("ASR 请求失败，%.1f 秒后重试 (%d/%d): %s", delay,
+                               attempt + 1, self.max_retries, exc)
+                time.sleep(delay)
+        raise RuntimeError(f"OpenAI ASR 请求失败: {last_error}")
 
     def _split_text_into_segments(
         self,
@@ -563,22 +658,54 @@ class OpenAIASREngine:
         data = transcript.model_dump()
         if "created_at" in data and not isinstance(data["created_at"], str):
             data["created_at"] = transcript.created_at.isoformat()
-        with open(transcript_file, "w", encoding="utf-8") as f:
+        temp_file = transcript_file.with_name(f".{transcript_file.name}.tmp")
+        with open(temp_file, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+        temp_file.replace(transcript_file)
 
-    def _progress_signature(self) -> str:
-        """进度/分片的有效性签名：模型或分块长度变了，旧进度就不能复用。"""
-        return f"{self.asr_model}@{self.chunk_seconds:g}s"
+    def _progress_signature(
+        self,
+        audio_files: list[Path],
+        prompt: str,
+        keywords: list[str],
+        languages: list[str],
+    ) -> str:
+        """对音频内容和全部识别参数签名，避免重试复用过期结果。"""
+        audio_fingerprints = []
+        for audio_file in sorted(audio_files):
+            digest = hashlib.sha256()
+            with open(audio_file, "rb") as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(block)
+            audio_fingerprints.append({
+                "name": audio_file.name,
+                "size": audio_file.stat().st_size,
+                "sha256": digest.hexdigest(),
+            })
+        payload = {
+            "version": 2,
+            "model": self.asr_model,
+            "chunk_seconds": self.chunk_seconds,
+            "context_chars": self.context_chars,
+            "audio": audio_fingerprints,
+            "prompt": prompt,
+            "keywords": keywords,
+            "languages": languages,
+            "chunk_encoding": "mp3-16khz-mono-v1",
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
-    def _load_progress(self, progress_file: Path) -> dict[tuple[str, int], dict]:
+    def _load_progress(self, progress_file: Path,
+                       signature: str) -> dict[tuple[str, int], dict]:
         """加载进度文件，按 (音频文件名, 块序号) 索引。
 
-        签名不匹配的条目直接丢弃：换模型或改分块长度后，旧块的时间边界和文本
-        都对不上，复用会产出错位的转写稿。
+        签名覆盖音频内容、模型、切分参数和全部上下文提示；任一项变化都不复用
+        旧结果，避免产生错位或使用过期术语的转写稿。
         """
         if not progress_file.exists():
             return {}
-        signature = self._progress_signature()
         progress: dict[tuple[str, int], dict] = {}
         try:
             with open(progress_file, "r", encoding="utf-8") as f:
@@ -598,6 +725,7 @@ class OpenAIASREngine:
     def _save_progress(
         self,
         progress_file: Path,
+        signature: str,
         audio_name: str,
         idx: int,
         chunk_start: float,
@@ -605,7 +733,7 @@ class OpenAIASREngine:
         result: dict,
     ):
         entry = {
-            "signature": self._progress_signature(),
+            "signature": signature,
             "audio": audio_name,
             "idx": idx,
             "chunk_start": chunk_start,

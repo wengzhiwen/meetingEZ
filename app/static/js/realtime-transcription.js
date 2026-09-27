@@ -9,7 +9,7 @@
  * - gpt-live-transcribe 支持 prompt（录音场景）/ keywords（术语、人名）/ languages（语言提示）
  * - 按 item_id 管理 live/final 状态
  */
-console.log('realtime-transcription.js loaded, build: 20260731a');
+console.log('realtime-transcription.js loaded, build: 20260926a');
 
 const REALTIME_STATUS = {
     IDLE: 'idle',
@@ -52,29 +52,6 @@ function normalizeRealtimeError(error) {
     };
 }
 
-function extractLogprobs(payload) {
-    const direct = payload?.logprobs;
-    const nested = payload?.item?.input_audio_transcription?.logprobs;
-    const value = direct || nested || [];
-    return Array.isArray(value) ? value : [];
-}
-
-function estimateConfidence(logprobs) {
-    const values = logprobs
-        .map((entry) => {
-            if (typeof entry === 'number') return entry;
-            if (entry && typeof entry.logprob === 'number') return entry.logprob;
-            if (entry && typeof entry.log_prob === 'number') return entry.log_prob;
-            return null;
-        })
-        .filter((value) => typeof value === 'number' && Number.isFinite(value));
-    if (!values.length) {
-        return null;
-    }
-    const avgLogprob = values.reduce((sum, value) => sum + value, 0) / values.length;
-    return Math.max(0, Math.min(1, Math.exp(avgLogprob)));
-}
-
 class RealtimeTranscription {
     constructor(options = {}) {
         this.pc = null; // RTCPeerConnection
@@ -91,6 +68,16 @@ class RealtimeTranscription {
         this.lastError = null;
         this._turnCounter = 0;
         this._statsTimer = null;
+        this._vadContext = null;
+        this._vadAnalyser = null;
+        this._vadTimer = null;
+        this._vadSpeechActive = false;
+        this._vadSpeechStartedAt = 0;
+        this._vadSilenceStartedAt = 0;
+        this._flushWaiters = [];
+        // commit 请求与服务端 committed 事件按发送顺序对齐，用于
+        // 精确等待会议停止时创建的那个 item，而不是任意旧 item。
+        this._pendingCommitRequests = [];
 
         // 配置。model 由后端 TRANSCRIPTION_MODEL 决定，前端不再硬编码模型名。
         // keywords / prompt / languages 只在 gpt-live-transcribe 上生效，后端按模型能力过滤。
@@ -109,6 +96,15 @@ class RealtimeTranscription {
             onConnected: options.onConnected || null,
             onDisconnected: options.onDisconnected || null,
             onStatusChange: options.onStatusChange || null
+        };
+
+        // gpt-live-transcribe 不支持 server_vad。浏览器侧用轻量能量 VAD 判断
+        // turn 结束，并通过 DataChannel 发送 input_audio_buffer.commit。
+        this.vad = {
+            threshold: Number(options.vadThreshold) || 0.018,
+            silenceMs: Number(options.vadSilenceMs) || 850,
+            minSpeechMs: Number(options.vadMinSpeechMs) || 250,
+            intervalMs: 50
         };
 
         // 按 item_id 管理的转写条目
@@ -256,6 +252,7 @@ class RealtimeTranscription {
 
             console.log('Realtime: WebRTC 连接已就绪');
             this._startOutboundAudioStats();
+            this._startClientVad();
         } catch (error) {
             console.error('Realtime: 连接失败', error);
             this.isConnecting = false;
@@ -315,8 +312,10 @@ class RealtimeTranscription {
             const data = JSON.parse(event.data);
             const type = data.type;
 
-            // DEBUG: 打印所有收到的消息
-            console.log('Realtime [recv]:', type, data);
+            // delta 事件高频，只打印状态和完成事件，避免长会议刷屏。
+            if (type !== 'conversation.item.input_audio_transcription.delta') {
+                console.log('Realtime [recv]:', type, data);
+            }
 
             switch (type) {
                 case 'session.created':
@@ -349,6 +348,10 @@ class RealtimeTranscription {
 
                 case 'input_audio_buffer.committed': {
                     const itemId = data.item_id;
+                    const commitRequest = this._pendingCommitRequests.shift();
+                    if (commitRequest?.waiter) {
+                        commitRequest.waiter.itemId = itemId || null;
+                    }
                     if (itemId) {
                         if (!this.items[itemId]) {
                             this.items[itemId] = { live: '', final: null, timestamp: Date.now(), order: null };
@@ -398,9 +401,6 @@ class RealtimeTranscription {
                         this.items[itemId] = { live: '', final: null, timestamp: Date.now(), order: this._turnCounter++ };
                     }
                     this.items[itemId].final = transcript;
-                    this.items[itemId].logprobs = extractLogprobs(data);
-                    this.items[itemId].confidence = estimateConfidence(this.items[itemId].logprobs);
-                    this.items[itemId].lowConfidence = this.items[itemId].confidence !== null && this.items[itemId].confidence < 0.75;
                     if (!this.metrics[itemId]) {
                         this.metrics[itemId] = {};
                     }
@@ -414,12 +414,13 @@ class RealtimeTranscription {
                         msFromFirstDelta: this.metrics[itemId].firstDeltaAt
                             ? Math.round(this.metrics[itemId].completedAt - this.metrics[itemId].firstDeltaAt)
                             : null,
-                        confidence: this.items[itemId].confidence
+                        detectedLanguages: data.languages || []
                     });
 
                     if (this.options.onTranscriptComplete) {
                         this.options.onTranscriptComplete(transcript, itemId, this.items[itemId]);
                     }
+                    this._resolveFlushWaiter(itemId);
                     break;
                 }
 
@@ -451,6 +452,7 @@ class RealtimeTranscription {
      * 清理资源（不释放外部传入的 mediaStream）
      */
     _cleanup(preserveStream = false) {
+        this._stopClientVad();
         if (this.dc) {
             this.dc.onopen = null;
             this.dc.onclose = null;
@@ -473,9 +475,128 @@ class RealtimeTranscription {
         }
         this.isConnected = false;
         this.isConnecting = false;
+        this._pendingCommitRequests = [];
         if (!preserveStream) {
             this.localStream = null;
         }
+        this._resolveFlushWaiters();
+    }
+
+    _sendEvent(payload) {
+        if (!this.dc || this.dc.readyState !== 'open') return false;
+        this.dc.send(JSON.stringify(payload));
+        return true;
+    }
+
+    _commitAudioTurn(reason = 'client_vad', waiter = null) {
+        if (!this._vadSpeechActive) return false;
+        const sent = this._sendEvent({ type: 'input_audio_buffer.commit' });
+        if (sent) {
+            this._pendingCommitRequests.push({ reason, waiter });
+            console.log('Realtime: committed audio turn', { reason });
+        }
+        this._vadSpeechActive = false;
+        this._vadSpeechStartedAt = 0;
+        this._vadSilenceStartedAt = 0;
+        return sent;
+    }
+
+    _startClientVad() {
+        this._stopClientVad();
+        if (!this.localStream || !this.localStream.getAudioTracks().length) return;
+        try {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            this._vadContext = new AudioContextClass();
+            if (this._vadContext.state === 'suspended') {
+                void this._vadContext.resume();
+            }
+            const source = this._vadContext.createMediaStreamSource(this.localStream);
+            this._vadAnalyser = this._vadContext.createAnalyser();
+            this._vadAnalyser.fftSize = 1024;
+            source.connect(this._vadAnalyser);
+            const samples = new Uint8Array(this._vadAnalyser.fftSize);
+
+            this._vadTimer = setInterval(() => {
+                if (!this._vadAnalyser || !this.isConnected) return;
+                this._vadAnalyser.getByteTimeDomainData(samples);
+                let sumSquares = 0;
+                for (const sample of samples) {
+                    const normalized = (sample - 128) / 128;
+                    sumSquares += normalized * normalized;
+                }
+                const rms = Math.sqrt(sumSquares / samples.length);
+                const now = performance.now();
+                if (rms >= this.vad.threshold) {
+                    if (!this._vadSpeechActive) {
+                        this._vadSpeechActive = true;
+                        this._vadSpeechStartedAt = now;
+                        if (this.options.onSpeechStarted) this.options.onSpeechStarted(null);
+                    }
+                    this._vadSilenceStartedAt = 0;
+                    return;
+                }
+                if (!this._vadSpeechActive) return;
+                if (!this._vadSilenceStartedAt) this._vadSilenceStartedAt = now;
+                const speechMs = now - this._vadSpeechStartedAt;
+                const silenceMs = now - this._vadSilenceStartedAt;
+                if (speechMs >= this.vad.minSpeechMs && silenceMs >= this.vad.silenceMs) {
+                    if (this.options.onSpeechStopped) this.options.onSpeechStopped(null);
+                    this._commitAudioTurn('client_vad');
+                }
+            }, this.vad.intervalMs);
+        } catch (error) {
+            console.warn('Realtime: 客户端 VAD 初始化失败', error);
+        }
+    }
+
+    _stopClientVad() {
+        if (this._vadTimer) {
+            clearInterval(this._vadTimer);
+            this._vadTimer = null;
+        }
+        if (this._vadContext) {
+            try { this._vadContext.close(); } catch (error) {}
+            this._vadContext = null;
+        }
+        this._vadAnalyser = null;
+        this._vadSpeechActive = false;
+        this._vadSpeechStartedAt = 0;
+        this._vadSilenceStartedAt = 0;
+    }
+
+    _resolveFlushWaiters() {
+        const waiters = this._flushWaiters.splice(0);
+        waiters.forEach(waiter => waiter.finish());
+    }
+
+    _resolveFlushWaiter(itemId) {
+        if (!itemId) return;
+        const waiter = this._flushWaiters.find(candidate => candidate.itemId === itemId);
+        if (waiter) waiter.finish();
+    }
+
+    async flushAndWait(timeoutMs = 5000) {
+        if (!this._vadSpeechActive || !this.dc || this.dc.readyState !== 'open') return;
+        await new Promise((resolve) => {
+            let settled = false;
+            const waiter = { itemId: null, finish: null };
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                this._flushWaiters = this._flushWaiters.filter(candidate => candidate !== waiter);
+                resolve();
+            };
+            waiter.finish = finish;
+            const timer = setTimeout(finish, timeoutMs);
+            this._flushWaiters.push(waiter);
+            if (!this._commitAudioTurn('meeting_stop', waiter)) {
+                finish();
+                return;
+            }
+            // 停止按钮后不再创建新 turn，只等待刚刚 commit 的 item。
+            this._stopClientVad();
+        });
     }
 
     /**
@@ -625,7 +746,7 @@ class RealtimeTranscription {
                 text: item.final,
                 timestamp: item.timestamp,
                 order: item.order,
-                confidence: item.confidence
+                confidence: null
             }));
     }
 

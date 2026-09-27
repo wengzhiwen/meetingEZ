@@ -36,17 +36,17 @@ TRANSCRIPTION_MODEL = os.getenv('TRANSCRIPTION_MODEL', 'gpt-live-transcribe')
 TRANSLATION_MODEL = os.getenv('TRANSLATION_MODEL', 'gpt-5.6-luna')
 TRANSLATION_REASONING_EFFORT = os.getenv('TRANSLATION_REASONING_EFFORT', 'high').strip()
 # 实时转写模型的延迟/准确率档位：minimal/low/medium/high/xhigh。
-# 值越低首个 delta 越快，但准确率略降；默认 low 适合实时字幕。
+# 值越低首个 delta 越快，但准确率略降；会议录音默认用 medium 平衡延迟和准确率。
 _TRANSCRIPTION_DELAY_OPTIONS = ('minimal', 'low', 'medium', 'high', 'xhigh')
-TRANSCRIPTION_DELAY = os.getenv('TRANSCRIPTION_DELAY', 'low').strip().lower()
+TRANSCRIPTION_DELAY = os.getenv('TRANSCRIPTION_DELAY', 'medium').strip().lower()
 if TRANSCRIPTION_DELAY not in _TRANSCRIPTION_DELAY_OPTIONS:
     print(f'[config] TRANSCRIPTION_DELAY={TRANSCRIPTION_DELAY!r} 不在 '
-          f'{_TRANSCRIPTION_DELAY_OPTIONS}，回退为 low')
-    TRANSCRIPTION_DELAY = 'low'
+          f'{_TRANSCRIPTION_DELAY_OPTIONS}，回退为 medium')
+    TRANSCRIPTION_DELAY = 'medium'
 # 单次 session 下发的 keywords 上限，避免把整张术语表塞进去拖慢识别。
 REALTIME_KEYWORDS_LIMIT = 100
-# 术语校正后置处理：realtime session 注入不了术语表，定格后的字幕交给便宜的文本
-# 模型按术语表纠错。默认 effort=high 质量优先；字幕延迟敏感时可降 low
+# 术语校正后置处理：独立 transcription session 可直接注入 keywords；
+# Translation session 的输入转写及译文仍在定格后交给文本模型按术语表纠错。
 # （gpt-5.6-luna + effort=low 实测约 4 秒 / 6 句，$0.20/$1.20 每百万 token）。
 REFINE_MODEL = os.getenv('REFINE_MODEL', 'gpt-5.6-luna')
 REFINE_REASONING_EFFORT = os.getenv('REFINE_REASONING_EFFORT', 'high').strip()
@@ -88,6 +88,14 @@ LANGUAGE_OPTIONS = [
 def _normalize_language_code(value):
     """归一化语言代码，便于 zh / zh-TW 这类比较"""
     return (value or '').strip().lower().split('-')[0]
+
+
+def _normalize_transcription_language_code(value):
+    """规范 ASR 语言提示，并保留官方支持的中文区域代码。"""
+    normalized = (value or '').strip().lower().replace('_', '-')
+    if normalized.startswith(('zh-cn', 'zh-tw', 'zh-hk')):
+        return normalized
+    return normalized.split('-')[0]
 
 
 def _is_same_language(left, right):
@@ -136,7 +144,9 @@ def _normalize_keyword_list(values, limit=REALTIME_KEYWORDS_LIMIT):
     seen = set()
     for raw in values:
         keyword = str(raw or '').strip()
-        if not keyword:
+        # OpenAI 会拒绝包含这些字符的整个 session/request；坏词条应被隔离，
+        # 不能让一条术语拖垮整场会议。
+        if not keyword or any(char in keyword for char in ('<', '>', '\r', '\n')):
             continue
         dedupe_key = keyword.lower()
         if dedupe_key in seen:
@@ -158,7 +168,7 @@ def _normalize_language_hints(values, limit=4):
     languages = []
     seen = set()
     for raw in values:
-        code = _normalize_language_code(raw)
+        code = _normalize_transcription_language_code(raw)
         if not code or code in seen:
             continue
         seen.add(code)
@@ -1626,7 +1636,7 @@ def create_realtime_session():
         return jsonify({'error': str(e)}), 500
 
     data = request.get_json() or {}
-    language = _normalize_language_code(data.get('language')) or None
+    language = _normalize_transcription_language_code(data.get('language')) or None
     prompt = data.get('prompt', '')
     transcription_config = _build_realtime_transcription_config(
         TRANSCRIPTION_MODEL,
@@ -1649,7 +1659,6 @@ def create_realtime_session():
                 'transcription': transcription_config
             }
         },
-        'include': ['item.input_audio_transcription.logprobs']
     }
 
     session_started_at = time.perf_counter()
@@ -1704,7 +1713,8 @@ def create_realtime_session():
 def create_realtime_translation_session():
     """
     创建 OpenAI Realtime Translation session 的 client secret。
-    该模式作为实验性旁路使用，不替代默认实时转写链路。
+    双语模式下每个目标语言各创建一路；权威原文始终由独立
+    Realtime transcription session 提供。
     """
     try:
         api_key = _get_api_key()
@@ -2064,9 +2074,9 @@ def _parse_refine_segments(raw_segments):
 def refine_transcript():
     """按术语表批量校正已定格的字幕片段（原文和译文都走这里）。
 
-    Realtime transcription session 和 Realtime Translation session 都注入不了
-    术语表（translation session 连 keywords 字段都不收），所以术语准确性靠这条
-    后置文本链路补。前端先显示 realtime 原始结果，本接口返回后再原位替换。
+    独立 Realtime transcription session 可以直接接收 keywords；Realtime
+    Translation session 的内部转写不接收这些字段，因此译文和兜底原文仍走这条
+    后置文本链路。前端先显示 realtime 原始结果，本接口返回后再原位替换。
     """
     try:
         api_key = _get_api_key()

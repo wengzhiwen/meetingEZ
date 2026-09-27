@@ -115,9 +115,7 @@
 
 创建 OpenAI Realtime transcription session 的 `client secret`。
 
-**当前实时页默认链路不调用它**：原文来自第 0 路 translation session 的 input transcript，
-术语表由 `/api/refine-transcript` 后置校正补。本接口保留为完整可用的备选路径——它是唯一
-能在"转写发生时"就注入术语表的入口。
+它是当前实时页的权威原文链路，也是在转写时直接注入项目术语的入口。
 
 请求体：
 
@@ -154,11 +152,10 @@
           "languages": ["zh", "en"],
           "prompt": "……",
           "keywords": ["翁志文", "MeetingEZ"],
-          "delay": "low"
+          "delay": "medium"
         }
       }
-    },
-    "include": ["item.input_audio_transcription.logprobs"]
+    }
   }
 }
 ```
@@ -178,7 +175,8 @@
 - 当前代码兼容两种返回格式：
   - 顶层 `value` / `expires_at`
   - 嵌套 `client_secret.value` / `client_secret.expires_at`
-- 不发送 `turn_detection`；默认依赖 `delay: "low"` 的低延迟流式 transcript deltas。
+- 不发送 `turn_detection`；浏览器侧用能量 VAD 判断轮次并发送
+  `input_audio_buffer.commit`。默认使用 `delay: "medium"` 平衡准确率与延迟。
   `delay` 支持 `minimal` / `low` / `medium` / `high` / `xhigh`，值越低首个 delta 越快、准确率略降。
 - `prompt` / `keywords` / `languages` 只有 `gpt-live-transcribe` 支持。后端按
   `_supports_transcription_context()` 做能力门控：换回上一代 `gpt-realtime-whisper` 时
@@ -238,10 +236,9 @@
 - 支持的目标语言按 OpenAI demo 白名单约束：`es`、`pt`、`fr`、`ja`、`ru`、`zh`、`de`、`ko`、`hi`、`id`、`vi`、`it`、`en`。
 - **translation session 的 `audio.input.transcription` 只接受 `model` 一个字段。**
   `prompt` / `keywords` / `languages` / `delay` 都会被以 400 `unknown_parameter` 拒绝（已实测）。
-  需要术语表注入就必须走独立的 `/api/realtime-session`。
-- 实时页创建两路 translation session，分别译入第一语言和第二语言；第 0 路 session 的
-  input transcript 同时作为权威原文（translation 内部本来就要转写，这份原文不额外计费）。
-  前端显示原文与两栏目标语言字幕，原文栏可隐藏。
+  权威原文已走独立 `/api/realtime-session`。
+- 双语模式创建两路 translation session；单语模式不创建。Translation 的 input
+  transcript 不再作为原文，只消费两路 output transcript。
 - transcript delta 不保证携带 `item_id`；前端按当前 input/output 流累积，并由 done 事件或短暂停顿完成分段。
 - 混合会议音频没有说话人音轨边界，因此当前链路不做说话人分离。
 
@@ -250,7 +247,8 @@
 按项目术语表批量校正已定格的字幕片段。原文和译文都走这个接口。
 
 存在的理由：Realtime Translation session 的 `audio.input.transcription` 只接受 `model`，
-`keywords` 会被 400 拒绝，所以术语准确性没法在转写/翻译时解决，只能在文本层补。
+`keywords` 会被 400 拒绝；独立 transcription 的权威原文可直接用 keywords，
+但 Translation 内部转写和译文仍需要在文本层补术语。
 前端的用法是"先直接给、再更新优化结果"——realtime 字幕立刻上屏，本接口返回后原位替换。
 
 请求体：
@@ -344,14 +342,11 @@
 
 ### 连接流程
 
-1. 前端为两种目标语言分别请求 `/api/realtime-translation-session`
-2. 后端向 OpenAI 创建两个 translation `client secret`
-3. 前端创建两路 `RTCPeerConnection`
-4. 前端把同一音频轨道加入两路连接并创建 data channel
-5. 前端分别生成 offer
-6. 前端将 SDP POST 到 `https://api.openai.com/v1/realtime/translations/calls`
-7. OpenAI 返回 answer SDP
-8. DataChannel 打开后开始接收 input/output transcript 事件
+1. 前端请求 `/api/realtime-session`，建立 1 路 transcription WebRTC 作为权威原文
+2. 双语模式再为两种目标语言分别请求 `/api/realtime-translation-session`
+3. 前端把同一音频轨道加入各路 `RTCPeerConnection`
+4. transcription SDP 发往 `/v1/realtime/calls`，translation SDP 发往 `/v1/realtime/translations/calls`
+5. DataChannel 打开后，独立转写事件更新原文，Translation output 事件更新译文
 
 ### 前端处理的关键事件
 

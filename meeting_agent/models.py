@@ -190,6 +190,9 @@ class Transcript(BaseModel):
     duration: float
     created_at: datetime
     language: str = "zh-CN"
+    # 新转写稿记录生成来源；旧 transcript.json 缺少这些字段时保持兼容。
+    asr_model: Optional[str] = None
+    asr_metadata: dict[str, Any] = Field(default_factory=dict)
 
     def get_full_text(self) -> str:
         """获取完整文本"""

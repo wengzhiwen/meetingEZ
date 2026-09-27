@@ -6,7 +6,7 @@
  * also emits a source-language transcript (session.input_transcript.*) which the
  * Beta UI can surface as the original caption.
  */
-console.log('realtime-translation.js loaded, build: 20260713a');
+console.log('realtime-translation.js loaded, build: 20260926a');
 
 class RealtimeTranslation {
     constructor(options = {}) {
@@ -26,7 +26,9 @@ class RealtimeTranslation {
         this.reconnectDelay = 2000;
         this.reconnectAttempts = 0;
         this._intentionalClose = false;
+        this._closing = false;
         this._reconnectTimer = null;
+        this._closeWaiters = [];
         // 用稳定 stream key 管理 input/output 的 live/final。服务端有 item_id/response_id
         // 时优先使用，否则生成本地序号；input/output 各自拥有独立命名空间。
         this.inputItems = {};
@@ -38,7 +40,7 @@ class RealtimeTranslation {
         // Translation transcript delta 不保证携带 item_id。按 input/output 各维护
         // 一个当前流，并用短暂停顿作为兜底完成边界（与 sokuji 的 pairing 思路一致）。
         this._transcriptSequence = 0;
-        this._transcriptSilenceMs = 1500;
+        this._transcriptSilenceMs = 2200;
         this._transcriptStreams = {
             input: { current: null, timer: null, lastFinalized: null },
             output: { current: null, timer: null, lastFinalized: null }
@@ -168,7 +170,7 @@ class RealtimeTranslation {
     }
 
     _attemptReconnect() {
-        if (this._intentionalClose) return;
+        if (this._intentionalClose || this._closing) return;
         // Skip if already back online, mid-connect, or with a reconnect pending.
         if (this.isConnected || this.isConnecting || this._reconnectTimer) return;
         if (this.reconnectAttempts >= this.maxReconnectAttempts) {
@@ -250,6 +252,13 @@ class RealtimeTranslation {
             if (this.options.onError) {
                 this.options.onError(event.error || event, this);
             }
+            return;
+        }
+
+        if (type === 'session.closed') {
+            this._closing = false;
+            const waiters = this._closeWaiters.splice(0);
+            waiters.forEach(resolve => resolve());
             return;
         }
 
@@ -355,9 +364,10 @@ class RealtimeTranslation {
 
         const finalizedAt = Date.now();
         const last = stream.lastFinalized;
-        if (!current && last && finalizedAt - last.at < 10000
-            && ((explicitKey && explicitKey === last.explicitKey)
-                || (!explicitKey && transcript === last.transcript))) {
+        const sameExplicitItem = explicitKey && explicitKey === last?.explicitKey;
+        const sameKeylessText = !explicitKey && transcript === last?.transcript;
+        if (!current && last && finalizedAt - last.at < 3000
+            && (sameExplicitItem || sameKeylessText)) {
             stream.current = null;
             return;
         }
@@ -425,6 +435,7 @@ class RealtimeTranslation {
 
     disconnect() {
         this._intentionalClose = true;
+        this._closing = false;
         if (this._reconnectTimer) {
             clearTimeout(this._reconnectTimer);
             this._reconnectTimer = null;
@@ -438,6 +449,34 @@ class RealtimeTranslation {
         this.isConnected = false;
         this.isConnecting = false;
         this.reconnectAttempts = 0;
+        const waiters = this._closeWaiters.splice(0);
+        waiters.forEach(resolve => resolve());
+    }
+
+    async closeAndDrain(timeoutMs = 2200) {
+        if (!this.dc || this.dc.readyState !== 'open') return;
+        // closeAndDrain 只在会议停止时调用。session.closed 往往会紧接着
+        // 关闭 data channel，提前标记为主动关闭，防止 onclose 又触发重连。
+        this._intentionalClose = true;
+        this._closing = true;
+        await new Promise((resolve) => {
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                this._closing = false;
+                this._closeWaiters = this._closeWaiters.filter(waiter => waiter !== finish);
+                resolve();
+            };
+            const timer = setTimeout(finish, timeoutMs);
+            this._closeWaiters.push(finish);
+            try {
+                this.dc.send(JSON.stringify({ type: 'session.close' }));
+            } catch (error) {
+                finish();
+            }
+        });
     }
 
     _waitForIceGatheringComplete(timeoutMs = 5000) {
@@ -486,4 +525,10 @@ class RealtimeTranslation {
     }
 }
 
-window.RealtimeTranslation = RealtimeTranslation;
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = RealtimeTranslation;
+}
+
+if (typeof window !== 'undefined') {
+    window.RealtimeTranslation = RealtimeTranslation;
+}

@@ -47,7 +47,7 @@ python3 -m py_compile app/routes.py
 
 - `OPENAI_API_KEY`：唯一凭据。Realtime client secret 签发、离线 ASR、纪要生成都用它。
 - `TRANSCRIPTION_MODEL`：Web 实时转写模型，默认 `gpt-live-transcribe`。
-- `TRANSCRIPTION_DELAY`：实时转写延迟档位 minimal/low/medium/high/xhigh，默认 `low`。
+- `TRANSCRIPTION_DELAY`：实时转写延迟档位 minimal/low/medium/high/xhigh，会议默认 `medium`。
 - `REALTIME_TRANSLATION_MODEL`：Web 实时翻译模型，默认 `gpt-realtime-translate`。
 - `REALTIME_TRANSLATION_INPUT_MODEL`：实时翻译的输入转写模型，默认 `gpt-live-transcribe`。
 - `OPENAI_ASR_MODEL`：离线文件 ASR 模型，默认 `gpt-transcribe`。
@@ -85,14 +85,15 @@ CLI Agent
 
 ## Web 实时转写链路
 
-一场会议开 2 路 translation WebRTC session：
+一场会议的 WebRTC 会话结构：
 
-1. `POST /api/realtime-translation-session` 为两种目标语言各签发一个 client secret，
-   通过 `/v1/realtime/translations/calls` 建连。
-2. 第 0 路的 `session.input_transcript.*` 作为权威混合原文（translation session 内部
-   本来就要转写才能翻译，这份原文是白拿的，不额外花钱）。
-3. 两路 `session.output_transcript.*` 分别输出第一语言和第二语言译文。
-4. input/output delta 不保证携带 `item_id`，前端按当前流累积并以 done 或静音超时收尾。
+1. `POST /api/realtime-session` 签发 1 路 `gpt-live-transcribe` client secret，
+   通过 `/v1/realtime/calls` 建连，作为唯一权威原文。
+2. 双语模式下，`POST /api/realtime-translation-session` 为两种目标语言各签发
+   一个 client secret，通过 `/v1/realtime/translations/calls` 建连；单语模式不开。
+3. 两路 `session.output_transcript.*` 分别输出第一语言和第二语言译文，
+   Translation input transcript 不再写入原文栏。
+4. 结束会议时，transcription 会 commit 末尾 turn，translation 会 close 并排空最终事件。
 
 不要把标准 API Key 放入浏览器端代码。不要回退到旧的浏览器 WebSocket + Base64 PCM 推流实现。
 
@@ -112,35 +113,32 @@ MediaStream，喂给与麦克风/标签页完全相同的下游链路。
 - 协议 v1 已冻结（见 `native-capture/README.md`），改动需两侧同步并 bump 版本。
 - 浏览器 WebSocket 的 `binaryType` 必须设为 `arraybuffer`（默认 Blob 会导致 PCM 静默丢弃）。
 
-### 术语表注入：只能走后置文本链路
+### 术语表注入：原文直接注入 + Translation 后置校正
 
-**realtime 这一层注入不了术语表，这是 API 硬限制，不是配置问题：**
+Translation session 的 `audio.input.transcription` 只接受 `model` 一个字段，
+`prompt` / `keywords` / `languages` / `delay` 会返回 400 `unknown_parameter`。但独立
+transcription session 接受这些字段，所以权威原文已在识别时直接获得项目背景、
+已确认术语和人员名。
 
-- translation session 的 `audio.input.transcription` 只接受 `model` 一个字段，
-  `prompt` / `keywords` / `languages` / `delay` 一律 400 `unknown_parameter`（已实测）。
-- 独立的 transcription session（`gpt-live-transcribe`）倒是接受这些字段，但那要多开
-  一路 WebRTC，每分钟多花 $0.017，且原文与译文来自不同模型实例会产生断句漂移。
-
-所以术语准确性由 `POST /api/refine-transcript` 补：
+后置 `POST /api/refine-transcript` 仍作为 Translation 输入转写/译文和原文的兜底：
 
 - realtime 结果**先直接上屏**，条目定格后进 `refineQueue`（`app/static/js/app.js`）。
 - 攒够 8 条或静默 1.2 秒 flush 一批，交给 `REFINE_MODEL`（默认 `gpt-5.6-luna`，
-  `effort=low`）按 keywords 纠错，返回后**原位替换**并重绘。
+  `effort=high`）按 keywords 纠错，返回后**原位替换**并重绘。
 - 原文和译文都走这条路——两路 translation 产出的译文同样带术语错误。
 - 校正失败/超时不影响已显示的字幕，静默保留原文。
 - keywords 来自 `/api/workspace/context-pack` 的 `realtimeKeywords`（术语表 canonical +
   人员标准名）加上手填术语框，**不含别名**——别名是已知的识别错误。
 - 没有术语表时前端根本不入队，后端也会短路返回，不产生调用。
 
-`REFINE_REASONING_EFFORT=none` 快约一倍（2s vs 4s），但实测会漏掉音译类错误
-（片假名写的产品名改不回来），默认 `low`。
+默认 `REFINE_REASONING_EFFORT=high` 优先保证术语修正率；只在字幕延迟更重要时才下调。
 
-### Realtime transcription session（当前默认链路不使用）
+### Realtime transcription session（当前权威原文链路）
 
-`POST /api/realtime-session` 和 `app/static/js/realtime-transcription.js` 仍然是完整
-可用的实现，支持 `gpt-live-transcribe` 的 `prompt` / `keywords` / `languages` / `delay`，
-按 `_supports_transcription_context()` 做模型能力门控。实时页当前不加载它。
-如果以后要把原文改回"转写时就注入术语表"，从这里接。
+`POST /api/realtime-session` 和 `app/static/js/realtime-transcription.js` 支持
+`gpt-live-transcribe` 的 `prompt` / `keywords` / `languages` / `delay`，按
+`_supports_transcription_context()` 做模型能力门控。浏览器侧 VAD 以
+`input_audio_buffer.commit` 分段，会议停止时排空末尾 turn。
 
 ## 离线会议处理链路
 
@@ -153,6 +151,11 @@ CLI Agent 处理项目/会议目录中的录音文件：
   -> GPT 纪要生成
   -> minutes.md / actions.md / timeline.md / context.md
 ```
+
+`OpenAIASREngine` 从项目、会议、人员与已确认术语生成识别上下文。小于 25MB
+的支持格式直接上传，大文件按静音分块；超时、429 和 5xx 做有界重试。
+`transcript.json.progress` 的签名覆盖音频内容、模型、分块和上下文参数，只有全部
+分块成功才原子替换正式 `transcript.json`。
 
 `meeting_agent/asr/engine.py`（`OpenAIASREngine`）的几个约束来自模型能力：
 

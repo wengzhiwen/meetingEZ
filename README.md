@@ -10,8 +10,8 @@
 ## 当前特性
 
 - 控制台首页 + 实时页全屏字幕：快速转写 / 项目模式两条入口
-- 实时会话：2 路 translation session 分别译入两种目标语言，第 0 路 input transcript 兼任权威原文
-- 术语校正：realtime 层注入不了术语表，由定格后的文本链路按项目术语表纠错、原位替换
+- 实时会话：1 路 `gpt-live-transcribe` 提供权威原文；双语模式再并行开 2 路 `gpt-realtime-translate`，单语模式不开翻译会话
+- 术语校正：权威原文直接接收项目 `keywords`，Translation 输入转写和译文再走后置校正
 - 音频输入：麦克风 / 标签页音频 / macOS 应用与系统音频（可叠加本地麦克风混音）
 - 访问控制（可选 `ACCESS_CODE`）、项目协同、自动滚动、导出 TXT、本地存储
 
@@ -29,11 +29,13 @@ python run.py
 
 - `OPENAI_API_KEY` — 全系统唯一模型凭据（Realtime / 翻译 / 离线 ASR / 纪要）
 - `ACCESS_CODE` — 可选，为空不启用登录
+- `TRANSCRIPTION_MODEL` — 权威原文的独立实时转写模型，默认 `gpt-live-transcribe`
+- `TRANSCRIPTION_DELAY` — 实时转写延迟/准确率档位，默认 `medium`
 - `REALTIME_TRANSLATION_MODEL` — 实时翻译模型，默认 `gpt-realtime-translate`
 - `REALTIME_TRANSLATION_INPUT_MODEL` — 翻译 session 的输入转写模型，默认 `gpt-live-transcribe`
 - `REFINE_MODEL` — 术语校正模型，默认 `gpt-5.6-luna`
 - `OPENAI_ASR_MODEL` — 离线文件转写模型，默认 `gpt-transcribe`
-- `TRANSCRIPTION_MODEL` — 独立转写 session 模型（当前默认链路不使用，见 `docs/API.md`）
+- `OPENAI_ASR_MAX_RETRIES` — 离线 ASR 的超时、限流和服务端错误重试次数，默认 `3`
 - `LOCAL_ASR_BASE_URL` — 本地 Qwen3-ASR 端点默认值（前端可改）
 - `SECRET_KEY` — Flask session 密钥
 

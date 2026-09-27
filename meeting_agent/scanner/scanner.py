@@ -80,14 +80,16 @@ class MeetingScanner:
         progress_file = meeting_dir / TRANSCRIPT_PROGRESS_FILE
 
         has_transcript = transcript_file.exists()
-        has_incomplete_asr = progress_file.exists() and not has_transcript
+        # 新流程只有全部分块成功才会删除 progress。旧版可能在部分
+        # 失败时仍写入 transcript.json，所以两者并存也必须标记为待重试。
+        has_incomplete_asr = progress_file.exists()
 
         # 检查纪要状态
         minutes_file = meeting_dir / MINUTES_FILE
         has_minutes = minutes_file.exists()
 
         # 判断是否需要处理
-        needs_asr = len(audio_files) > 0 and not has_transcript
+        needs_asr = len(audio_files) > 0 and (not has_transcript or has_incomplete_asr)
         needs_minutes = has_transcript and not has_minutes
 
         # 如果纪要存在但比转写旧，也需要更新
@@ -114,7 +116,7 @@ class MeetingScanner:
             audio_files=audio_files,
             has_transcript=has_transcript,
             has_minutes=has_minutes,
-            needs_asr=needs_asr or has_incomplete_asr,
+            needs_asr=needs_asr,
             needs_minutes=needs_minutes,
             is_processing=is_processing,
             asr_state=asr_state,

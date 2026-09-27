@@ -564,7 +564,8 @@ def build_empty_context_pack(
 REALTIME_KEYWORDS_LIMIT = 100
 
 
-def _build_realtime_keywords(confirmed_terms, people_config) -> list[str]:
+def _build_realtime_keywords(confirmed_terms, people_config,
+                             project_meta=None) -> list[str]:
     """构建 gpt-live-transcribe / gpt-transcribe 的 keywords 列表。
 
     keywords 是"希望模型写对的字面词"，因此只收录术语表的 canonical 形式和
@@ -585,6 +586,10 @@ def _build_realtime_keywords(confirmed_terms, people_config) -> list[str]:
 
     for person in (people_config.people or {}).values():
         push(person.name)
+    for member in (getattr(project_meta, "team", None) or []):
+        push(member.name)
+        # 昵称可能是会议里真实说出的称呼，与 ASR 错误别名不是同一概念。
+        push(member.nickname)
     for entry in confirmed_terms:
         push(entry.canonical)
 
@@ -680,7 +685,8 @@ def build_context_pack(
     background_excerpt = _truncate_text(background_context, limit=400)
 
     people_config = scanner.load_people_config(handle.path)
-    realtime_keywords = _build_realtime_keywords(confirmed_terms, people_config)
+    realtime_keywords = _build_realtime_keywords(confirmed_terms, people_config,
+                                                  project_meta)
     realtime_prompt = _build_realtime_prompt(project_summary,
                                              _build_asr_background(background_mgr),
                                              recent_meetings)

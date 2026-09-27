@@ -863,6 +863,9 @@ OPENAI_API_KEY=your_openai_api_key
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_ASR_MODEL=gpt-transcribe   # 离线文件转写
 OPENAI_ASR_LANGUAGES=             # 预期输入语言，留空自动检测
+OPENAI_ASR_TIMEOUT=300            # 单次请求超时秒数
+OPENAI_ASR_MAX_RETRIES=3          # 超时、429 和 5xx 重试次数
+OPENAI_ASR_RETRY_BASE_SECONDS=1.0 # 指数退避基准秒数
 
 # Agent 配置
 PROJECTS_DIR=./projects           # 多项目模式的根目录
@@ -878,6 +881,12 @@ ASR_KEYWORDS_LIMIT=100            # 单次请求 keywords 上限
 DEFAULT_LANGUAGE=zh-CN            # 默认语言
 TIMEZONE=Asia/Shanghai            # 时区
 ```
+
+离线 ASR 会从项目、会议、人员和已确认术语中生成 `prompt` / `keywords` /
+`languages`。单个支持格式且不超过 25MB 的录音直接上传，避免二次有损转码；
+较大录音按静音边界分块。分块成功结果写入 `transcript.json.progress`，只有所有
+音频块完成后才原子性地发布 `transcript.json`；中途失败会保留可验证的断点供下次续跑。
+输出的 `asr_metadata.timestamps_estimated=true` 明确标记时间戳为分块边界与字符比例估算值。
 
 ---
 

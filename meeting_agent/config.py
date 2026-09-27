@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     # 预期输入语言，逗号分隔的 ISO-639-1 短码；留空则由模型自动检测。
     openai_asr_languages: str = ""
     openai_asr_timeout: int = 300
+    # 单个分块遇到超时、限流或服务端错误时的自动重试次数。
+    openai_asr_max_retries: int = 3
+    openai_asr_retry_base_seconds: float = 1.0
 
     # 目录配置
     meetings_dir: Path = Path("./meetings")

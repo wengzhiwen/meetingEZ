@@ -186,52 +186,23 @@ OpenAI 在 2026-07 发布了两个新转写模型，本项目已全量迁移过�
 
 ---
 
-## VAD 最佳实践
+## VAD 与 turn 提交
 
-### 结论：先用 `server_vad`
+`gpt-live-transcribe` 的 transcription-only 会话不支持对话模式的
+`server_vad` 或 `semantic_vad`。本项目因此不下发 `turn_detection`，而是在浏览器侧
+用轻量能量 VAD 找到静音边界，然后发送 `input_audio_buffer.commit`。
 
-Realtime VAD 指南给出了两种 turn detection 方式：
+当前起始值是：
 
-- `server_vad`
-- `semantic_vad`
+- RMS 阈值 `0.018`
+- 最小语音时长 `250ms`
+- 静音时长 `850ms`
+- 检测间隔 `50ms`
 
-对于实时转写工具，建议先从 **`server_vad`** 起步。
-
-原因：
-
-- 行为更可预测
-- 参数更容易调优
-- 更适合字幕/听写这种“尽快出字”的场景
-
-### 推荐起始参数
-
-建议从下面的范围开始调：
-
-- `threshold`: `0.45 ~ 0.60`
-- `prefix_padding_ms`: `200 ~ 300`
-- `silence_duration_ms`: `300 ~ 600`
-
-可以把它们理解为：
-
-- `threshold`：环境越嘈杂，通常越需要提高
-- `prefix_padding_ms`：避免切掉句首
-- `silence_duration_ms`：越小越快出结果，但也越容易切得过碎
-
-### 什么时候考虑 `semantic_vad`
-
-如果你的用户主要是长句口语、思考停顿多、说话节奏不规则，可以尝试 `semantic_vad`。它更关注“说完没有”而不只是“静音了没有”。
-
-但在产品第一版中，我仍建议先落在 `server_vad`，因为更容易建立清晰、可解释、可复现的工程参数体系。
-
-### 什么时候关闭 VAD
-
-只有在以下场景，我才建议关闭自动 VAD 并改为手动提交：
-
-- 你有按住说话/松开发送的交互
-- 前端已经实现了自己的高质量分段策略
-- 你希望完全掌控 turn commit 时机
-
-否则，保留服务端 VAD 通常是更省心的方案。
+这些是前端分段参数，不是 OpenAI session 字段。嘈杂会议室可提高 RMS
+阈值；经常把句子切碎时应增加静音时长。结束会议时还要主动 commit
+尾段，再等待该 commit 对应 `item_id` 的 completion，避免被更早 turn 的
+completion 误唤醒而丢失最后一句。
 
 ---
 
@@ -313,21 +284,12 @@ Realtime transcription 文档中最关键的事件包括：
 
 ---
 
-## 置信度与可疑文本标记
+## 置信度与可疑文本
 
-Realtime transcription 支持通过 `include: ["item.input_audio_transcription.logprobs"]` 返回 logprobs。官方文档说明，这可以用于估算 transcription confidence。
-
-### 推荐做法
-
-不建议在普通用户 UI 上直接显示“92% 置信度”这样的数字。
-
-更好的用法是：
-
-- 低置信 token 做轻微高亮或下划线
-- 低置信整段做“建议复核”标记
-- 在高级模式或质检后台里显示更详细的 confidence 指标
-
-这样既能利用 logprobs 带来的价值，又不会让用户对置信度数字产生误解。
+当前 `gpt-live-transcribe` 不提供可靠的 token logprobs、置信度、时间戳或说话人标签。
+不要发送旧链路的 `include: ["item.input_audio_transcription.logprobs"]`，也不要在 UI
+中伪造置信百分比。质量保障应使用真实会议音频的人工抽样、WER/CER A/B
+与术语命中率。
 
 ---
 
@@ -368,10 +330,10 @@ client secret 用于安全创建会话，但会话建立后，不应为了“tok
 优先策略：
 
 - WebRTC
-- `server_vad`
-- 较短的 `silence_duration_ms`
-- 显式设置 `language`
-- 使用小而准的术语 `prompt`
+- 客户端 VAD + `input_audio_buffer.commit`
+- 较低的 `delay`
+- 用 `languages` 数组提示会议语言
+- 使用小而准的 `keywords`
 
 ### 如果你更看重准确率
 
@@ -382,7 +344,7 @@ client secret 用于安全创建会话，但会话建立后，不应为了“tok
 - 维护 `keywords`：人名和专有名词的收益最大
 - 正确配置 `noise_reduction`
 - 维护术语表
-- 使用 logprobs 做可疑文本复核
+- 用真实音频 A/B 测试字错率和术语命中率
 
 ### 如果你更看重成本
 
@@ -427,15 +389,15 @@ client secret 用于安全创建会话，但会话建立后，不应为了“tok
 - 会话类型：`transcription`
 - 音频格式：24kHz mono PCM
 - 模型：`gpt-live-transcribe`
-- 延迟：`delay` 档位可配（`TRANSCRIPTION_DELAY`，默认 `low`，可选 minimal/low/medium/high/xhigh）
+- 延迟：`delay` 档位可配（`TRANSCRIPTION_DELAY`，默认 `medium`，可选 minimal/low/medium/high/xhigh）
 - 语言：`languages` 数组给提示，双语会议把两种都给上
 - 术语提示：`keywords` 传项目术语表 canonical + 人员标准名；`prompt` 传项目背景
 - 噪声处理：`near_field`
-- VAD：不发送 `turn_detection`
-- 分段/出字：依赖 `delay`（默认 `low`）的低延迟流式 transcript deltas
+- VAD：不发送 `turn_detection`，浏览器侧能量 VAD 在静音边界发送 commit
+- 分段/出字：客户端 commit + `delay` 的流式 transcript deltas
 - 事件消费：`delta` + `completed`
 - 数据建模：按 `item_id` 管理 live/final 状态
-- 置信度：启用 logprobs，但默认不直接显示百分比
+- 置信度：当前模型不提供，不显示伪置信数字
 
 ---
 
@@ -478,7 +440,8 @@ client secret 用于安全创建会话，但会话建立后，不应为了“tok
 
 如果你的目标是尽快做出一个真正可上线的浏览器实时转写产品，我建议你坚持下面这条主线：
 
-**用 WebRTC 接 Realtime transcription，用极小后端签 client secret，用 `server_vad` 做第一版分段，用 `item_id` 驱动前端状态机，用术语表与 logprobs 做质量增强。**
+**用 WebRTC 接 Realtime transcription，由最小后端签 client secret，用客户端 VAD + commit
+做分段，用 `item_id` 驱动前端状态机，用 `keywords` 和真实会议音频 A/B 做质量增强。**
 
 这条路线的优点是：
 
