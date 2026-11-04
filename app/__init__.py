@@ -107,7 +107,9 @@ def create_app():
 
     # 注册路由
     from app.routes import main_bp
+    from app.live.routes import live_bp
     app.register_blueprint(main_bp)
+    app.register_blueprint(live_bp)
 
     # 清理服务器重启后残留的锁文件
     _recover_orphaned_processing()

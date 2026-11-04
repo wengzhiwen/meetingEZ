@@ -704,6 +704,10 @@ def build_context_pack(
         "recentMeetings": recent_meetings,
         "realtimeKeywords": realtime_keywords,
         "realtimePrompt": realtime_prompt,
+        "glossaryEntries": [{
+            "canonical": entry.canonical,
+            "aliases": entry.aliases,
+        } for entry in confirmed_terms],
     }
 
 

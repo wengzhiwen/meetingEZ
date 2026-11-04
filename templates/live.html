@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="robots" content="noindex">
+    <title>实时会议 · MeetingEZ</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/live.css') }}?v=20261104a">
+    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='logo.svg') }}">
+</head>
+<body class="lv-page" data-room="{{ room_id }}">
+    <header class="lv-bar">
+        <div class="lv-heading">
+            <h1 id="roomTitle">实时会议</h1>
+            <time id="roomClock" class="lv-clock"></time>
+        </div>
+        <ul id="sourcePills" class="lv-pills" aria-label="音源"></ul>
+        <div class="lv-actions">
+            <div id="viewToggle" class="lv-toggle" role="group" aria-label="显示语言" hidden></div>
+            <button id="btnSources" type="button" class="lv-btn" data-i18n="sources" hidden>音源</button>
+            <button id="btnShare" type="button" class="lv-btn" data-i18n="share">共享</button>
+            <button id="btnDisplay" type="button" class="lv-btn" data-i18n="display">显示</button>
+            <button id="btnEnd" type="button" class="lv-btn lv-btn-danger" data-i18n="end" hidden>结束</button>
+        </div>
+    </header>
+
+    <p id="connectionLost" class="lv-notice" role="status" data-i18n="connectionLost" hidden>与服务器的连接中断，正在重试…</p>
+    <p id="endedBanner" class="lv-notice" role="status" data-i18n="ended" hidden>会议已结束，字幕可以在“共享”里导出。</p>
+
+    <div id="laneHeaders" class="lv-lane-headers" aria-hidden="true"></div>
+
+    <main id="captionScroller" class="lv-scroller">
+        <div id="captionList" class="lv-list" role="log" aria-label="字幕"></div>
+        <div id="emptyState" class="lv-empty">
+            <h2 id="emptyTitle">等待发言</h2>
+            <p id="emptyHint"></p>
+            <button id="emptyAction" type="button" class="lv-btn lv-btn-primary" data-i18n="connectSource" hidden>接入音源</button>
+        </div>
+    </main>
+
+    <button id="jumpLatest" type="button" class="lv-jump" data-i18n="backToLatest" hidden>回到最新</button>
+    <div id="toast" class="lv-toast" role="status" hidden></div>
+    <div id="panelBackdrop" class="lv-backdrop" hidden></div>
+
+    <aside id="panelSources" class="lv-panel" aria-label="音源" hidden>
+        <header>
+            <h2 data-i18n="sources">音源</h2>
+            <button type="button" class="lv-btn lv-btn-quiet" data-close-panel data-i18n="close" data-i18n-aria="close" aria-label="关闭">关闭</button>
+        </header>
+        <h3 id="localSourceHeading" data-i18n="thisDevice" hidden>这台设备上的音源</h3>
+        <ul id="localSourceList" class="lv-source-list"></ul>
+
+        <form id="sourceForm" class="lv-form">
+            <h3 data-i18n="newSource">接入新音源</h3>
+            <div class="lv-choice" role="radiogroup" aria-label="音源类型">
+                <label><input type="radio" name="sourceKind" value="mic" checked><span data-i18n="microphone">麦克风</span></label>
+                <label><input type="radio" name="sourceKind" value="tab"><span data-i18n="tabAudio">标签页音频</span></label>
+                <label><input type="radio" name="sourceKind" value="app"><span data-i18n="appAudio">应用 / 系统音频</span></label>
+            </div>
+
+            <div id="fieldsMic" class="lv-fields">
+                <label class="lv-field">
+                    <span data-i18n="device">设备</span>
+                    <select id="micDevice"><option value="" data-i18n="defaultMic">系统默认麦克风</option></select>
+                </label>
+                <label class="lv-field">
+                    <span data-i18n="scenario">使用场景</span>
+                    <select id="micPreset">
+                        <option value="room" data-i18n="presetRoom">会议室 / 桌面麦克风（多人共用）</option>
+                        <option value="headset" data-i18n="presetHeadset">耳麦（单人近讲）</option>
+                    </select>
+                </label>
+                <label class="lv-check">
+                    <input type="checkbox" id="micEcho">
+                    <span data-i18n="echo">这台设备正在外放远端的声音（开启回声消除）</span>
+                </label>
+            </div>
+
+            <div id="fieldsTab" class="lv-fields" hidden>
+                <p class="lv-help" data-i18n="tabHint">点击接入后，在浏览器弹窗里选择会议所在的标签页，并勾选“共享标签页音频”。适合网页版会议。</p>
+            </div>
+
+            <div id="fieldsApp" class="lv-fields" hidden>
+                <p id="collectorStatus" class="lv-help" role="status"></p>
+                <div id="collectorPermission" hidden>
+                    <button id="collectorGrant" type="button" class="lv-btn" data-i18n="grant">授权屏幕录制</button>
+                </div>
+                <label class="lv-check">
+                    <input type="checkbox" id="collectorSystem">
+                    <span data-i18n="systemAudio">采集整个系统的声音</span>
+                </label>
+                <div id="collectorApps" class="lv-app-list" role="group" aria-label="要采集的应用"></div>
+                <button id="collectorRefresh" type="button" class="lv-btn lv-btn-quiet" data-i18n="refreshApps">刷新应用列表</button>
+            </div>
+
+            <label class="lv-field">
+                <span data-i18n="sourceName">名称（字幕上显示）</span>
+                <input id="sourceLabel" type="text" maxlength="40" placeholder="例如：北京会议室" data-i18n-placeholder="sourceNamePlaceholder">
+            </label>
+            <p id="sourceError" class="lv-error" role="alert" hidden></p>
+            <button id="btnAddSource" type="submit" class="lv-btn lv-btn-primary lv-btn-wide" data-i18n="connect">接入</button>
+            <p class="lv-help" data-i18n="sourceHelp">一个房间可以接入多个音源。同一句话被多个音源同时听到时，只显示一次。</p>
+        </form>
+    </aside>
+
+    <aside id="panelShare" class="lv-panel" aria-label="共享" hidden>
+        <header>
+            <h2 data-i18n="share">共享</h2>
+            <button type="button" class="lv-btn lv-btn-quiet" data-close-panel data-i18n="close" data-i18n-aria="close" aria-label="关闭">关闭</button>
+        </header>
+        <h3 data-i18n="watch">观看字幕</h3>
+        {% if access_protected %}
+        <p class="lv-help" data-i18n="watchHintProtected">发给所有参会者，手机扫码也行。打开后要输入访问码。</p>
+        {% else %}
+        <p class="lv-help" data-i18n="watchHint">发给所有参会者，手机扫码也行。</p>
+        {% endif %}
+        <img id="shareViewQr" class="lv-qr" alt="观看链接二维码" width="220" height="220">
+        <div class="lv-copy">
+            <input id="shareViewUrl" type="text" readonly aria-label="观看链接">
+            <button id="copyViewUrl" type="button" class="lv-btn" data-i18n="copy">复制</button>
+        </div>
+        <div id="shareSourceBlock" hidden>
+            <h3 data-i18n="addFromOther">从其他设备接入音源</h3>
+            <p class="lv-help" data-i18n="addFromOtherHint">比如另一间会议室的电脑。持有这个链接的人可以向房间送入音频，并产生转写费用，只发给需要的人。</p>
+            <div class="lv-copy">
+                <input id="shareSourceUrl" type="text" readonly aria-label="音源链接">
+                <button id="copySourceUrl" type="button" class="lv-btn" data-i18n="copy">复制</button>
+            </div>
+            <p id="shareInsecure" class="lv-warning" data-i18n="insecure" hidden>当前不是 HTTPS 访问：其他设备可以看字幕，但浏览器不允许它们使用麦克风。</p>
+        </div>
+        <h3 data-i18n="exportCaptions">导出字幕</h3>
+        <div class="lv-links">
+            <a id="export-txt" class="lv-btn" data-i18n="exportText" download>文本</a>
+            <a id="export-vtt" class="lv-btn" download>WebVTT</a>
+            <a id="export-json" class="lv-btn" download>JSON</a>
+        </div>
+    </aside>
+
+    <aside id="panelDisplay" class="lv-panel" aria-label="显示" hidden>
+        <header>
+            <h2 data-i18n="display">显示</h2>
+            <button type="button" class="lv-btn lv-btn-quiet" data-close-panel data-i18n="close" data-i18n-aria="close" aria-label="关闭">关闭</button>
+        </header>
+        <h3 data-i18n="fontSize">字号</h3>
+        <div id="fontToggle" class="lv-toggle lv-toggle-wide" role="group" aria-label="字号">
+            <button type="button" data-font="s" data-i18n="fontS">小</button>
+            <button type="button" data-font="m" data-i18n="fontM">中</button>
+            <button type="button" data-font="l" data-i18n="fontL">大</button>
+            <button type="button" data-font="xl" data-i18n="fontXL">特大</button>
+        </div>
+        <h3 data-i18n="projector">投影</h3>
+        <button id="btnFullscreen" type="button" class="lv-btn lv-btn-wide" data-i18n="fullscreen">全屏</button>
+    </aside>
+
+    <script src="{{ url_for('static', filename='js/local-collector-client.js') }}?v=20261104a"></script>
+    <script type="module" src="{{ url_for('static', filename='js/live/main.js') }}?v=20261104a"></script>
+</body>
+</html>

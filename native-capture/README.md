@@ -1,7 +1,7 @@
 # MeetingEZ Capture（macOS 本地音频采集器）
 
 菜单栏常驻小程序：采集**其他应用**（Zoom/Teams 等会议客户端）或**整个系统**的音频输出，
-通过本机 WebSocket 提供给 meetingEZ 实时页（`/realtime`）做实时转写/翻译。
+通过本机 WebSocket 提供给 meetingEZ 实时会议室，作为一个音源做实时字幕。
 
 ```
 ┌─────────────┐  ScreenCaptureKit   ┌────────────────────┐   WebSocket(127.0.0.1:17642)
@@ -14,7 +14,7 @@
                                                  Realtime Translation session
 ```
 
-设计原则：**采集器只解决采集**。一切选择 UI（应用列表、模式、麦克风混音）都在 web 端实现，
+设计原则：**采集器只解决采集**。一切选择 UI（应用列表、模式）都在 web 端实现，
 本程序没有配置界面，后续 web 端改版无需更新它。
 
 ## 要求

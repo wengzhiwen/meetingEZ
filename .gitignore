@@ -214,6 +214,7 @@ __marimo__/
 
 # Local Data
 projects/
+data/live/
 .claude/
 
 # SwiftPM 构建产物（native-capture/）

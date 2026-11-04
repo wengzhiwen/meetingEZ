@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from app.routes import _normalize_keyword_list, _normalize_language_hints
+from app.live.openai_session import normalize_keyword_list, normalize_language_hints
 from app.workspace_service import _build_realtime_keywords
 from meeting_agent.asr.engine import OpenAIASREngine
 from meeting_agent.config import (Config, Settings, TRANSCRIPT_FILE,
@@ -29,7 +29,7 @@ class ASRPipelineTests(unittest.TestCase):
 
     def test_realtime_hint_normalization_preserves_chinese_locale(self):
         self.assertEqual(
-            _normalize_language_hints(["zh-TW", "en-US", "zh_TW"]),
+            normalize_language_hints(["zh-TW", "en-US", "zh_TW"]),
             ["zh-tw", "en"],
         )
 
@@ -41,7 +41,7 @@ class ASRPipelineTests(unittest.TestCase):
 
     def test_realtime_keywords_drop_request_breaking_characters(self):
         self.assertEqual(
-            _normalize_keyword_list(
+            normalize_keyword_list(
                 ["MeetingEZ", "bad<term", "line\nbreak", "meetingez"]),
             ["MeetingEZ"],
         )

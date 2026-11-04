@@ -13,11 +13,10 @@
 ## 项目事实
 
 - Web 应用入口是 Flask：`run.py` -> `app/__init__.py` -> `app/routes.py`。
-- 控制台入口是 `/`，实时转写页是 `/realtime`。
-- 全系统只用 OpenAI 一家模型供应商。OpenRouter、智谱、VibeVoice 的代码已于 2026-07-31 全部删除，不要重新引入。
-- Web 实时页始终开 1 路 transcription session 作为权威原文；双语模式再开 2 路 translation session，单语模式不开。
-- 实时翻译模型是 `gpt-realtime-translate`；独立转写直接接收 keywords，Translation 内部转写和译文由 `/api/refine-transcript` 后置校正补（默认 `gpt-5.6-luna`）。
-- Realtime client secret 由后端 `/api/realtime-session` 和 `/api/realtime-translation-session` 签发。
+- 控制台入口是 `/`，实时会议室是 `/live/<room>`，由 `/realtime` 创建。
+- 全系统只用 OpenAI 一家模型供应商。OpenRouter、智谱、VibeVoice 的代码已于 2026-07-31 全部删除，本地 Qwen3-ASR 已于 2026-11-04 移除，不要重新引入。
+- 实时字幕：每个音源 1 路 `gpt-live-transcribe`（WebRTC），后端统一去重和翻译（默认 `gpt-6-luna`），经 SSE 分发给所有观看者。不要换回 `gpt-realtime-translate`，原因见 `docs/AUDIO_ARCHITECTURE.md`。
+- Realtime client secret 由 `/api/live/rooms/<id>/sources/<sid>/secret` 签发。
 - 前端不保存 OpenAI 标准 API Key。
 - 离线会议处理由 `meeting_agent` CLI 完成，ASR 用 `gpt-transcribe`（`/v1/audio/transcriptions`）。
 
@@ -26,22 +25,26 @@
 ```bash
 source venv/bin/activate
 python run.py
-gunicorn -w 2 -b 0.0.0.0:5090 run:app
+gunicorn run:app  # 读取 gunicorn.conf.py；实时房间只能单进程，不要加 -w 2
 python -m meeting_agent status --project <项目名>
 python -m meeting_agent run --project <项目名> --meeting <会议目录名>
 yapf -ir meeting_agent/ app/
 pylint meeting_agent/ app/
 python3 -m py_compile app/routes.py
+python -m unittest tests.test_live_core tests.test_asr_pipeline
+node tests/test_live_client.mjs
+python tests/e2e/run_live_e2e.py --audio speech.wav  # 真实浏览器 + 假 OpenAI
+python tools/live_smoke.py  # 真实 API，确认模型权限和延迟
 ```
 
 项目没有前端构建步骤。
 
 ## 关键文件
 
-- `app/routes.py`：Flask 路由、Realtime session 签发、翻译代理、后台处理触发。
+- `app/routes.py`：控制台路由、后台处理触发。
+- `app/live/`：实时字幕后端（`room.py` 状态机与 Hub、`chunker.py`、`dedupe.py`、`translator.py`、`routes.py` 等）。
 - `app/workspace_service.py`：项目、会议、上下文包、术语和文件管理服务。
-- `app/static/js/app.js`：实时页主逻辑。
-- `app/static/js/realtime-transcription.js`：WebRTC Realtime 封装和事件状态机。
+- `app/static/js/live/`：实时字幕前端（`transcriber.js` 单音源管线、`endpointer.js` 断句、`vad.js`、`main.js` 页面）。
 - `app/static/js/workspace/`：控制台 SPA 原生 JS 模块。
 - `meeting_agent/asr/router.py`：离线 ASR 状态编排（只剩 OpenAI 一个 provider）。
 - `meeting_agent/asr/engine.py`：`OpenAIASREngine`，gpt-transcribe 分块转写。
@@ -49,19 +52,15 @@ python3 -m py_compile app/routes.py
 - `meeting_agent/llm/client.py` 和 `meeting_agent/llm/prompts.py`：纪要生成。
 - `meeting_agent/memory/`：项目记忆写入。
 
-## 修改实时转写时
+## 修改实时字幕时
 
-- 同步检查 `TRANSCRIPTION_MODEL` 默认值、前端默认 model、`env.example` 和当前文档。
-- 保持 session 类型为 `transcription`，不要改成对话模式。
+- 先读 `docs/AUDIO_ARCHITECTURE.md`，里面记录了每个设计的原因和不能放宽的约束。
+- 同步检查 `app/live/settings.py`、`env.example` 和当前文档。
+- 保持 session 类型为 `transcription`，不要改成对话模式；不发送 `turn_detection`。
 - 保持后端签发 client secret，不要把 API Key 暴露给浏览器。
-- 当前 Realtime 关键配置是 24kHz PCM、`near_field` noise reduction、`delay: "medium"`。
-- 不发送 `turn_detection`；不要发送 `server_vad` 或对话模式的 `semantic_vad`。
-- 事件处理围绕 `conversation.item.input_audio_transcription.delta` 和 `completed`。
-- `prompt` / `keywords` / `languages` 只有 `gpt-live-transcribe` 支持，按
-  `_supports_transcription_context()` 做能力门控，不要无差别下发。
-- translation session 只接受 `audio.input.transcription.model`，其他上下文字段会
-  400 `unknown_parameter`。权威原文的术语走独立 transcription keywords；Translation 仍走 `/api/refine-transcript` 后置校正。
-- 改字幕定格逻辑时记得同步 `enqueueRefine()` 的调用点，漏掉就等于那条字幕不做术语校正。
+- `prompt` / `keywords` 里含 `<`、`>`、换行会让整个 session 被拒，走 `normalize_keyword_list`。
+- 别名是已知的识别错误，不能作为 keywords 下发。
+- 改连接、断句、轮换逻辑后跑 `tests/e2e/`，这些问题单元测试测不全。
 
 ## 修改离线 Agent 时
 
@@ -82,5 +81,5 @@ python3 -m py_compile app/routes.py
 
 - Python 路由改动：至少运行 `python3 -m py_compile app/routes.py`。
 - CLI Agent 改动：优先运行相关 `python -m meeting_agent ...` 命令做烟测。
-- 前端改动：检查浏览器控制台相关路径、事件名、DOM id 是否一致；本项目没有自动前端测试。
+- 前端改动：实时字幕跑 `node tests/test_live_client.mjs` 和 `tests/e2e/`；控制台检查浏览器控制台相关路径、事件名、DOM id 是否一致。
 - 文档改动：至少用 `rg` 搜索旧模型名、旧 endpoint 或旧流程描述，确认当前文档没有明显矛盾。

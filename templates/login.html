@@ -68,13 +68,13 @@
         <div class="login-container">
             <img src="{{ url_for('static', filename='logo.svg') }}" alt="" class="login-logo-mark">
             <h1>MeetingEZ</h1>
-            <p class="subtitle">请输入访问码</p>
+            <p class="subtitle">请输入访问码 · Enter access code</p>
             {% if error %}
             <div class="login-error">{{ error }}</div>
             {% endif %}
-            <form method="POST" action="{{ url_for('main.login') }}">
-                <input type="password" name="access_code" placeholder="访问码" autofocus required autocomplete="off">
-                <button type="submit" class="btn btn-success">进入</button>
+            <form method="POST" action="{{ url_for('main.login', next=return_path) }}">
+                <input type="password" name="access_code" placeholder="访问码 / Access code" autofocus required autocomplete="off">
+                <button type="submit" class="btn btn-success">进入 / Enter</button>
             </form>
         </div>
     </div>

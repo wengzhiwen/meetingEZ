@@ -1,3 +1,5 @@
+> 历史文档：2026-11-04 实时字幕已重写，当前实现见 [AUDIO_ARCHITECTURE.md](AUDIO_ARCHITECTURE.md)。
+
 # 实时转写功能详细设计
 
 ## 1. 功能概述

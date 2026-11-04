@@ -2,19 +2,12 @@
 
 ## 概述
 
-当前 Web 应用已经收敛为“控制台 + 实时页”双入口：
+Web 应用由控制台和实时会议室组成：
 
 - 控制台负责项目选择、会议创建和流程分流
-- 实时页负责采集音频
-- 后端签发 OpenAI Realtime `client secret`
-- 前端通过 WebRTC 与 OpenAI 建立 transcription session
-- 后端代理翻译请求
-
-不再使用：
-- 浏览器端保存 API Key
-- 分段上传 `/v1/audio/transcriptions`
-- 浏览器直连翻译接口
-- 前端 WebSocket + Base64 PCM 推流
+- 会议室（`/live/<room>`）接入音源、显示字幕；所有人都可以打开
+- 后端签发 OpenAI Realtime `client secret`，音频由浏览器通过 WebRTC 直连 OpenAI
+- 后端接收转写文本，统一去重、翻译，经 SSE 分发
 
 ## 页面与登录
 
@@ -31,7 +24,7 @@
 
 ### `GET /realtime`
 
-实时转写页面。
+实时会议入口：确认语言和项目后创建房间，跳转到 `/live/<room>`。
 
 常见 query 参数：
 
@@ -43,9 +36,13 @@
 - `secondaryLanguage=<lang>`
 - `languageMode=single_primary|bilingual`
 
+### `GET /live/<room>`
+
+会议室页面。配置了 `ACCESS_CODE` 时未登录会跳到 `/login?next=<原地址>`，登录后回到这里。带有效的 `?k=<key>` 时可以接入音源（key 随后从地址栏移除）。
+
 ### `GET|POST /login`
 
-访问码登录页。
+访问码登录页。`next` 只接受 `/live/` 开头的路径，其他值一律回控制台。
 
 - 当 `ACCESS_CODE` 为空时，登录保护自动关闭。
 - 当 `ACCESS_CODE` 已配置时，所有页面与 API 都受 session 保护。
@@ -91,346 +88,127 @@
 - 写入 `_meeting.json`
 - 重定向到 `/realtime?mode=project...`
 
-### `POST /api/test-connection`
-
-测试后端 `OPENAI_API_KEY` 是否可用。
-
-成功返回：
-
-```json
-{
-  "ok": true
-}
-```
-
-失败返回：
-
-```json
-{
-  "error": "..."
-}
-```
-
-### `POST /api/realtime-session`
-
-创建 OpenAI Realtime transcription session 的 `client secret`。
-
-它是当前实时页的权威原文链路，也是在转写时直接注入项目术语的入口。
-
-请求体：
-
-```json
-{
-  "languages": ["zh", "en"],
-  "prompt": "这是「MeetingEZ - 会议转写工具」的项目会议录音。项目背景：……",
-  "keywords": ["翁志文", "MeetingEZ", "WebRTC"]
-}
-```
-
-- `languages`：预期输入语言（ISO-639-1 短码数组），是提示不是限制，最多 4 个。
-- `prompt`：自由文本的录音场景描述，不是指令。
-- `keywords`：希望模型写对的字面词（人名、产品名、缩写），最多 100 个。
-- 兼容旧字段 `language`（单个短码）。
-
-后端当前创建的 session 配置：
-
-```json
-{
-  "session": {
-    "type": "transcription",
-    "audio": {
-      "input": {
-        "format": {
-          "type": "audio/pcm",
-          "rate": 24000
-        },
-        "noise_reduction": {
-          "type": "near_field"
-        },
-        "transcription": {
-          "model": "gpt-live-transcribe",
-          "languages": ["zh", "en"],
-          "prompt": "……",
-          "keywords": ["翁志文", "MeetingEZ"],
-          "delay": "medium"
-        }
-      }
-    }
-  }
-}
-```
-
-返回体：
-
-```json
-{
-  "clientSecret": "rt_...",
-  "expiresAt": 1234567890,
-  "session": {}
-}
-```
-
-说明：
-
-- 当前代码兼容两种返回格式：
-  - 顶层 `value` / `expires_at`
-  - 嵌套 `client_secret.value` / `client_secret.expires_at`
-- 不发送 `turn_detection`；浏览器侧用能量 VAD 判断轮次并发送
-  `input_audio_buffer.commit`。默认使用 `delay: "medium"` 平衡准确率与延迟。
-  `delay` 支持 `minimal` / `low` / `medium` / `high` / `xhigh`，值越低首个 delta 越快、准确率略降。
-- `prompt` / `keywords` / `languages` 只有 `gpt-live-transcribe` 支持。后端按
-  `_supports_transcription_context()` 做能力门控：换回上一代 `gpt-realtime-whisper` 时
-  这三个字段不会下发（发了会被 400 `unknown_parameter` 拒绝），只发 `model` / `language` / `delay`。
-
-### `POST /api/realtime-translation-session`
-
-创建 OpenAI Realtime Translation session 的 `client secret`。
-
-该接口是当前实时页的唯一翻译 session 签发入口；前端会为两种目标语言各调用一次。
-
-请求体：
-
-```json
-{
-  "targetLanguage": "ja"
-}
-```
-
-后端当前创建的 session 配置：
-
-```json
-{
-  "session": {
-    "model": "gpt-realtime-translate",
-    "audio": {
-      "input": {
-        "transcription": {
-          "model": "gpt-live-transcribe"
-        },
-        "noise_reduction": {
-          "type": "near_field"
-        }
-      },
-      "output": {
-        "language": "ja"
-      }
-    }
-  }
-}
-```
-
-返回体：
-
-```json
-{
-  "clientSecret": "ek_...",
-  "expiresAt": 1234567890,
-  "targetLanguage": "ja",
-  "model": "gpt-realtime-translate",
-  "session": {}
-}
-```
-
-说明：
-
-- 支持的目标语言按 OpenAI demo 白名单约束：`es`、`pt`、`fr`、`ja`、`ru`、`zh`、`de`、`ko`、`hi`、`id`、`vi`、`it`、`en`。
-- **translation session 的 `audio.input.transcription` 只接受 `model` 一个字段。**
-  `prompt` / `keywords` / `languages` / `delay` 都会被以 400 `unknown_parameter` 拒绝（已实测）。
-  权威原文已走独立 `/api/realtime-session`。
-- 双语模式创建两路 translation session；单语模式不创建。Translation 的 input
-  transcript 不再作为原文，只消费两路 output transcript。
-- transcript delta 不保证携带 `item_id`；前端按当前 input/output 流累积，并由 done 事件或短暂停顿完成分段。
-- 混合会议音频没有说话人音轨边界，因此当前链路不做说话人分离。
-
-### `POST /api/refine-transcript`
-
-按项目术语表批量校正已定格的字幕片段。原文和译文都走这个接口。
-
-存在的理由：Realtime Translation session 的 `audio.input.transcription` 只接受 `model`，
-`keywords` 会被 400 拒绝；独立 transcription 的权威原文可直接用 keywords，
-但 Translation 内部转写和译文仍需要在文本层补术语。
-前端的用法是"先直接给、再更新优化结果"——realtime 字幕立刻上屏，本接口返回后原位替换。
-
-请求体：
-
-```json
-{
-  "segments": [
-    { "id": "rt-input-abc-1", "lang": "zh", "text": "我们这次在 Meeting EZ 里接入了实时转写。" },
-    { "id": "rt-translate-en-...", "lang": "en", "text": "We shipped the Meeting E Z pipeline with web RTC." }
-  ],
-  "keywords": ["MeetingEZ", "WebRTC", "翁志文"],
-  "context": "项目摘要: ...\n背景说明: ..."
-}
-```
-
-返回体（**只回传真正被改动的片段**，没改的不出现）：
-
-```json
-{
-  "segments": [
-    { "id": "rt-input-abc-1", "text": "我们这次在 MeetingEZ 里接入了实时转写。" },
-    { "id": "rt-translate-en-...", "text": "We shipped the MeetingEZ pipeline with WebRTC." }
-  ]
-}
-```
-
-说明：
-
-- 模型由 `REFINE_MODEL` 决定，默认 `gpt-5.6-luna`；reasoning effort 由
-  `REFINE_REASONING_EFFORT` 决定，默认 `high`。
-- 单次最多 `REFINE_MAX_SEGMENTS`（12）个片段、`REFINE_MAX_CHARS`（4000）字符，超出直接截断。
-- `keywords` 为空时直接返回 `{"segments": []}`，不调用模型——没有术语表就没有校正依据。
-- 模型偶尔会把 `changed` 标反，后端以文本比对为准，只回传 `text != 原文` 的片段。
-- 前端批大小 8、静默 1.2 秒 flush、最多 2 个并发请求；失败静默保留 realtime 原文。
-
 ### `GET /api/workspace/projects`
 
-返回当前工作区可见项目列表。
-
-返回示例：
-
-```json
-{
-  "projects": [
-    {
-      "id": "__default__",
-      "name": "meetings",
-      "isDefault": true
-    }
-  ]
-}
-```
+返回工作区项目列表。
 
 ### `GET /api/workspace/context-pack`
 
-返回项目增强包，供实时页增强 prompt 和后置处理。
+返回项目增强包（`realtimePrompt`、`realtimeKeywords`、`glossaryEntries` 等）。创建项目会议房间时服务端直接使用同一份数据。
 
-查询参数：
+---
 
-- `project`
-- `primaryLanguage`
-- `secondaryLanguage`
-- `languageMode`
+## 实时房间 API
 
-说明：
+配置了 `ACCESS_CODE` 时，下面所有接口都要先登录，未登录返回 `401`。在此之上：
 
-- 当 `project=__none__` 时，表示快速模式，返回空增强包
-- 当传入真实项目时，会返回项目摘要、背景说明、术语和近期会议
+| 能力 | 需要 |
+|---|---|
+| 创建房间 | 登录 |
+| 观看、导出 | 登录 + room id（不可猜测） |
+| 增删音源、签发 client secret、上报转写、结束会议 | 登录 + room key（`X-Live-Key` 请求头） |
 
-返回字段示例：
+### `POST /api/live/rooms`
 
 ```json
 {
-  "projectId": "__default__",
-  "projectName": "示例项目",
-  "languageMode": "single_primary",
-  "primaryLanguage": "zh",
-  "secondaryLanguage": "",
-  "confirmedTermsCount": 12,
-  "glossaryLines": ["MeetingEZ | 米听易"],
-  "recentMeetings": ["2026-03-23 需求评审"],
-  "realtimePrompt": ""
+  "title": "产品周会",
+  "languages": ["zh", "en"],
+  "projectId": "demo",
+  "meetingDir": "2026-11-04-weekly",
+  "terms": "MeetingEZ | Meeting EZ | 迷听易\n张三"
 }
 ```
 
-### `POST /api/translate`
+`languages` 是 1~2 种语言，支持 `zh`、`zh-TW`、`en`、`ja`、`ko`、`es`、`fr`、`de`、`pt`、`ru`；一种语言时不翻译。`terms` 一行一条，`标准写法 | 别名 | 别名`，与项目术语表合并。
 
-兼容保留的后置翻译代理。它可调用 Responses API 完成智能修正、术语表、会议上下文和双向翻译，但当前实时页固定使用 Realtime Translation，不调用此接口。
+返回 `201`：`{ "id": "...", "key": "...", "state": { ... } }`。
 
-## 前端与 OpenAI Realtime
+### `GET /api/live/rooms/<id>`
 
-### 连接流程
+全量快照：`{ "rev": 42, "state": {...}, "segs": [...], "canContribute": false }`。
 
-1. 前端请求 `/api/realtime-session`，建立 1 路 transcription WebRTC 作为权威原文
-2. 双语模式再为两种目标语言分别请求 `/api/realtime-translation-session`
-3. 前端把同一音频轨道加入各路 `RTCPeerConnection`
-4. transcription SDP 发往 `/v1/realtime/calls`，translation SDP 发往 `/v1/realtime/translations/calls`
-5. DataChannel 打开后，独立转写事件更新原文，Translation output 事件更新译文
+### `GET /api/live/rooms/<id>/stream?since=<rev>`
 
-### 前端处理的关键事件
+SSE。每条消息 `id` 是版本号，断线后 `EventSource` 带 `Last-Event-ID` 自动续传。`data` 与快照同构，只含 `since` 之后的变化；`state` 仅在房间状态变化时出现。
 
-| 事件 | 用途 |
-|------|------|
-| `input_audio_buffer.speech_started` | 开始显示“正在识别...” |
-| `conversation.item.input_audio_transcription.delta` | 更新 live transcript |
-| `conversation.item.input_audio_transcription.completed` | 写入最终字幕 |
-| `error` | 展示连接或会话错误 |
-
-### 状态建模
-
-前端按 `item_id` 维护两层文本：
-
-- `live`
-  增量渲染中的文本
-- `final`
-  完整提交后的文本
-
-## 前端 UI 状态
-
-当前页面结构：
-
-- 控制台首页
-- 实时页：全屏字幕区 + 底部吸附工具栏 + 设置浮层
-
-底部工具栏包含：
-
-- 音量条
-- 计时/状态文本
-- 麦克风测试
-- 自动滚动
-- 下载
-- 清空
-- 设置
-- 单一 `开始/结束` 切换按钮
-
-设置浮层包含：
-
-- API 测试按钮
-- 连接状态
-- 项目工作区选择
-- 语言模式
-- 音频输入源
-- 麦克风设备选择
-- 主要语言 / 第二语言
-- 字体大小
-
-## 性能日志
-
-当前实现已经加入性能日志，便于排查：
-
-### 后端日志
-
-统一前缀：
-
-```text
-[perf]
+```json
+{
+  "rev": 43,
+  "segs": [{
+    "id": "aB3d-7",
+    "seq": 7,
+    "source": "aB3d",
+    "t": 1793500000.1,
+    "final": true,
+    "done": false,
+    "origin": 0,
+    "lanes": [
+      { "text": "这个方案可以。", "tail": "", "wait": false, "err": false },
+      { "text": "This plan works.", "tail": "", "wait": false, "err": false }
+    ]
+  }]
+}
 ```
 
-关键阶段：
+- `lanes` 与房间的语言一一对应。`tail` 是还没切成子句的原文，`wait` 表示译文在路上，`err` 表示这一段翻译失败。
+- `origin` 是原文所在栏；同一轮混说两种语言时为 `null`。
+- `{ "id": "...", "seq": 7, "hidden": true }` 表示这一行应当消失（噪声幻觉或跨音源重复）。
 
-- `realtime_session_created`
-- `realtime_session_failed`
-- `translate_request_received`
-- `translate_openai_response`
-- `translate_request_completed`
-- `translate_request_failed`
+### `POST /api/live/rooms/<id>/sources`
 
-### 前端日志
+注册音源。`{ "label": "北京会议室", "kind": "mic|tab|app", "preset": "room|headset|digital" }`。`preset` 决定 `noise_reduction`：`far_field`、`near_field`、关闭。返回 `{ "id": "...", "label": "..." }`。
 
-浏览器 console 关键前缀：
+### `DELETE /api/live/rooms/<id>/sources/<sid>`
 
-- `Realtime [perf]`
-- `UI [perf]`
+移除音源，未定稿的发言按现有文本定稿。
 
-用于观察：
+### `POST /api/live/rooms/<id>/sources/<sid>/secret`
 
-- `speech_started -> first delta`
-- `first delta -> completed`
-- 翻译请求总耗时
+签发该音源的 client secret：`{ "clientSecret": "...", "expiresAt": 0 }`。session 配置（模型、语言、keywords、prompt、降噪）完全由服务端决定。
+
+### `POST /api/live/rooms/<id>/sdp`
+
+代理 SDP 交换到 `/v1/realtime/calls`。请求头 `X-OpenAI-Client-Secret`，请求体是 SDP offer，返回 answer。
+
+### `POST /api/live/rooms/<id>/sources/<sid>/events`
+
+音源批量上报，重复投递是安全的。
+
+```json
+{ "events": [
+  { "t": "partial", "item": "item_1", "text": "到目前为止的全部文本" },
+  { "t": "final", "item": "item_1", "text": "定稿文本" },
+  { "t": "drop", "item": "item_2" },
+  { "t": "speech", "on": true },
+  { "t": "status", "state": "listening", "detail": "silero" }
+] }
+```
+
+### `POST /api/live/rooms/<id>/end`
+
+结束会议。之后上报返回 `409`，观看和导出不受影响。
+
+### `GET /api/live/rooms/<id>/export.<txt|vtt|json>`
+
+导出字幕。
+
+### `GET /api/live/qr.svg?text=<url>`
+
+把加入链接画成二维码。
+
+## 浏览器与 OpenAI
+
+每个音源独立一路 WebRTC，封装在 `app/static/js/live/transcriber.js`：
+
+1. `.../secret` 取 client secret，`.../sdp` 完成 SDP 交换，打开 `oai-events` DataChannel
+2. 消费 `conversation.item.input_audio_transcription.delta` / `.completed` / `.failed`、`input_audio_buffer.committed`、`error`
+3. Silero VAD 判断说完后发 `input_audio_buffer.commit`；噪声发 `input_audio_buffer.clear`
+
+事件一律按 `item_id` 建模。不同轮次的 completed 不保证按序到达，`delta` 只是预览，`completed` 才是权威文本。
 
 ## 认证与错误约定
 
-- 未登录访问 API：返回 `401 {"error":"Unauthorized"}`
-- 前端在收到 `401` 后跳转 `/login`
-- 后端所有 OpenAI 代理错误统一返回 JSON `error` 字段
+- 控制台、会议室页面和 `/api/workspace/*`、`/api/live/*` 都受 `ACCESS_CODE` 保护，未登录时 API 返回 `401`，页面跳转登录
+- 实时房间：key 错误 `403`，房间不存在 `404`，已结束 `409`，多进程部署 `503`
+- 错误响应统一为 `{ "error": "..." }`

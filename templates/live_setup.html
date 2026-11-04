@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>开始实时会议 · MeetingEZ</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/live.css') }}?v=20261104a">
+    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='logo.svg') }}">
+</head>
+<body class="lv-setup-body">
+    <main class="lv-setup">
+        <header class="lv-setup-head">
+            <a href="{{ url_for('main.index') }}" class="lv-logo" aria-label="返回控制台">
+                <img src="{{ url_for('static', filename='logo.svg') }}" alt="">
+            </a>
+            <div>
+                <h1>开始实时会议</h1>
+                <p>创建后可以从多台设备接入音源，所有人打开链接就能看到两种语言的字幕。</p>
+            </div>
+        </header>
+        <form id="setupForm" class="lv-form" autocomplete="off">
+            <label class="lv-field">
+                <span>会议名称</span>
+                <input name="title" type="text" maxlength="120" value="{{ meeting_title }}" placeholder="实时会议">
+            </label>
+            <div class="lv-field-row">
+                <label class="lv-field">
+                    <span>语言一</span>
+                    <select id="languageA" name="languageA">
+                        {% for option in language_options %}
+                        <option value="{{ option.code }}" {% if option.code == primary_language %}selected{% endif %}>{{ option.label }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <label class="lv-field">
+                    <span>语言二</span>
+                    <select id="languageB" name="languageB">
+                        <option value="" {% if not secondary_language %}selected{% endif %}>不翻译（单语言会议）</option>
+                        {% for option in language_options %}
+                        <option value="{{ option.code }}" {% if option.code == secondary_language %}selected{% endif %}>{{ option.label }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+            </div>
+            <label class="lv-field">
+                <span>项目</span>
+                <select name="project">
+                    {% for project in project_options %}
+                    <option value="{{ project.id }}" {% if project.id == project_id %}selected{% endif %}>{{ project.label }}</option>
+                    {% endfor %}
+                </select>
+                <small>关联项目后，自动使用项目的术语表、成员名和背景。</small>
+            </label>
+            <label class="lv-field">
+                <span>临时术语（可选）</span>
+                <textarea name="terms" rows="3" spellcheck="false" placeholder="一行一条，可以用竖线列出常被听错的写法：&#10;MeetingEZ | Meeting EZ | 迷听易"></textarea>
+            </label>
+            <input type="hidden" name="meetingDir" value="{{ meeting_dir }}">
+            <p id="setupError" class="lv-error" role="alert" hidden></p>
+            <button id="setupSubmit" type="submit" class="lv-btn lv-btn-primary lv-btn-wide">进入会议室</button>
+        </form>
+    </main>
+    <script type="module" src="{{ url_for('static', filename='js/live/setup.js') }}?v=20261104a"></script>
+</body>
+</html>

@@ -13,7 +13,7 @@
  * LocalCollectorClient 只管协议与连接状态机（自动重连、last-wins 被踢感知），
  * 不碰 WebAudio；CollectorAudioPipeline 把 PCM 经 AudioWorklet 环形缓冲重建成
  * MediaStream（欠载静音、超水位丢旧限延迟），管线在采集器短暂断线时保持存活
- * （RealtimeTranslation 重连会复用同一 MediaStream，不能中途销毁）。
+ * （转写连接重连和轮换都复用同一 MediaStream，不能中途销毁）。
  *
  * 术语：采集器 = collector；应用音频 = 其他 App 的输出（Zoom/Teams 等）。
  */

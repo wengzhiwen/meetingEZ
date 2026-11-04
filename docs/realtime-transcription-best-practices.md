@@ -178,31 +178,24 @@ OpenAI 在 2026-07 发布了两个新转写模型，本项目已全量迁移过�
 - **Realtime Translation session 不接受这些字段。** `audio.input.transcription` 下只允许
   `model`，其余会 400 `unknown_parameter`。
 
-如果你的链路是 translation session（拿不到 `keywords`），还有第二条路：**后置文本校正**。
-本项目走的就是这条——realtime 字幕先上屏，定格后批量交给便宜的文本模型按术语表纠错，
-返回再原位替换。本项目默认 `effort=high`（质量优先）；若压字幕延迟可降到 `low`，
-实测 `gpt-5.6-luna` + `effort=low` 约 4 秒 / 6 句，$0.20/$1.20 每百万 token，
-比多开一路 realtime session（$0.017/分钟）便宜一个数量级。代价是术语正确的文本会晚几秒出现。
+本项目的字幕翻译用文本模型，术语直接进翻译提示；已知别名在上屏前确定性替换，详见
+[AUDIO_ARCHITECTURE.md](AUDIO_ARCHITECTURE.md)。
 
 ---
 
 ## VAD 与 turn 提交
 
 `gpt-live-transcribe` 的 transcription-only 会话不支持对话模式的
-`server_vad` 或 `semantic_vad`。本项目因此不下发 `turn_detection`，而是在浏览器侧
-用轻量能量 VAD 找到静音边界，然后发送 `input_audio_buffer.commit`。
+`server_vad` 或 `semantic_vad`，也不下发 `turn_detection`。本项目在浏览器侧跑
+Silero VAD v6，判断说完后发送 `input_audio_buffer.commit`。参数见
+`app/static/js/live/endpointer.js`：
 
-当前起始值是：
+- 语音概率阈值：进入 `0.45`，退出 `0.3`（滞回，避免在阈值附近抖动）
+- 静音 `650ms` 算说完；不足 `200ms` 的语音不提交，直接 `input_audio_buffer.clear`
+- 独白超过 `14s` 在下一个小停顿切分，超过 `28s` 强切
+- 转写在出字而 VAD 没触发（人离麦太远）时，出字停止 `1.5s` 也提交
 
-- RMS 阈值 `0.018`
-- 最小语音时长 `250ms`
-- 静音时长 `850ms`
-- 检测间隔 `50ms`
-
-这些是前端分段参数，不是 OpenAI session 字段。嘈杂会议室可提高 RMS
-阈值；经常把句子切碎时应增加静音时长。结束会议时还要主动 commit
-尾段，再等待该 commit 对应 `item_id` 的 completion，避免被更早 turn 的
-completion 误唤醒而丢失最后一句。
+结束会议时主动 commit 尾段，再等对应 `item_id` 的 completion，避免丢掉最后一句。
 
 ---
 
@@ -218,13 +211,13 @@ Realtime transcription 支持 `audio.input.noise_reduction`，且噪声处理发
 
 ### 推荐策略
 
-- 笔记本内置麦克风、耳机麦克风、近距离讲话：`near_field`
-- 会议室、桌面远场拾音、外放环境：`far_field`
-- 你自己已经有成熟前端降噪链路：可尝试 `null`
+- 耳机麦克风、近距离讲话：`near_field`
+- 会议室、桌面、笔记本内置麦克风：`far_field`
+- 标签页、系统音频等已经干净的数字信号：`null`
 
-### 默认建议
+### 本项目的选择
 
-第一版产品建议直接用默认的 `near_field`，除非你明确知道自己是远场拾音产品。
+按音源类型选择（`app/live/openai_session.py` 的 `NOISE_PROFILES`）。共用音源是本项目的主要场景，所以麦克风默认 `far_field`。
 
 ---
 
@@ -392,8 +385,8 @@ client secret 用于安全创建会话，但会话建立后，不应为了“tok
 - 延迟：`delay` 档位可配（`TRANSCRIPTION_DELAY`，默认 `medium`，可选 minimal/low/medium/high/xhigh）
 - 语言：`languages` 数组给提示，双语会议把两种都给上
 - 术语提示：`keywords` 传项目术语表 canonical + 人员标准名；`prompt` 传项目背景
-- 噪声处理：`near_field`
-- VAD：不发送 `turn_detection`，浏览器侧能量 VAD 在静音边界发送 commit
+- 噪声处理：按音源类型，麦克风默认 `far_field`
+- VAD：不发送 `turn_detection`，浏览器侧 Silero VAD 在静音边界发送 commit
 - 分段/出字：客户端 commit + `delay` 的流式 transcript deltas
 - 事件消费：`delta` + `completed`
 - 数据建模：按 `item_id` 管理 live/final 状态
@@ -441,7 +434,7 @@ client secret 用于安全创建会话，但会话建立后，不应为了“tok
 如果你的目标是尽快做出一个真正可上线的浏览器实时转写产品，我建议你坚持下面这条主线：
 
 **用 WebRTC 接 Realtime transcription，由最小后端签 client secret，用客户端 VAD + commit
-做分段，用 `item_id` 驱动前端状态机，用 `keywords` 和真实会议音频 A/B 做质量增强。**
+做分段，用 `item_id` 驱动状态机，用 `keywords` 和真实会议音频 A/B 做质量增强。**
 
 这条路线的优点是：
 

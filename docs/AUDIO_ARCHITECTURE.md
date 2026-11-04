@@ -1,187 +1,151 @@
-# MeetingEZ 当前架构
+# 实时字幕架构
+
+目标场景：多人通过数个共用音源，在一场会议里用两种语言来回沟通。不管会议怎么开（一间会议室、两间会议室连线、线上加线下），所有人都能看到两种语言的准实时字幕，字幕能用上已有的术语表。
 
 ## 总览
 
-当前 Web 端已经不是旧的“分段上传 + Worker WAV 编码”方案，也不再提供后置翻译与 Realtime 的模式切换，而是：
+```text
+ 设备 A：会议室麦克风 ──┐ WebRTC（音频不经过本服务）
+ 设备 A：Zoom 应用音频 ─┼──> OpenAI gpt-live-transcribe（每个音源一路）
+ 设备 B：另一间会议室 ──┘        │ DataChannel：delta / completed
+        │  Silero VAD 断句        │
+        │  commit                 ▼
+        └────────────────  浏览器（音源端）
+                                  │ POST 转写文本（批量）
+                                  ▼
+                     ┌──────── 房间 Hub（Flask 进程内）────────┐
+                     │ 跨音源去重 → 术语别名替换 → 子句切分    │
+                     │ → gpt-6-luna 翻译（流式）→ 整轮定稿     │
+                     │ → segments.jsonl                        │
+                     └──────────────┬──────────────────────────┘
+                                    │ SSE
+                    投影 / 手机 / 笔记本：两栏逐句对齐的字幕
+```
+
+## 为什么不用 gpt-realtime-translate
+
+上一版架构是同一路混音喂给 1 路转写 + 2 路 `gpt-realtime-translate`。对“两种语言来回切换”这个核心场景，它有几个结构性问题，都来自官方文档：
+
+| 需求 | gpt-realtime-translate | 现在的做法 |
+|---|---|---|
+| 每句话两种语言都有 | [已是目标语言的语音可能完全静默](https://developers.openai.com/cookbook/examples/voice_solutions/realtime_translation_guide)，所以每一栏都缺一半内容 | 原文进它自己那一栏，译文补另一栏 |
+| 两栏逐句对齐 | [事件没有 `item_id`，也没有轮次边界](https://developers.openai.com/api/reference/resources/realtime/translation-server-events)，只能靠静音超时猜 | 两栏由同一个 segment 产出 |
+| 术语表 | [不支持提示词、术语表，可能替换错名字和实体](https://developers.openai.com/cookbook/examples/voice_solutions/realtime_translation_guide) | 翻译提示里直接约束 |
+| 混说两种语言 | [官方列为需要自测的场景，并提到可能断断续续](https://developers.openai.com/cookbook/examples/voice_solutions/realtime_translation_guide) | 按子句归栏，混说时两栏都由模型渲染 |
+| 多音源 | [官方建议按“音源数 × 语言数”开 session，不要混音](https://developers.openai.com/api/docs/guides/realtime-translation) | 音源数量不影响翻译结构 |
+| 费用（每小时，1 个音源） | $5.10（转写 $1.02 + 翻译 2 × $2.04） | 约 $1.3（转写 $1.02 + 翻译约 $0.3，翻译部分是估算） |
+
+它的优势是延迟低，而且直接出语音。本项目只要字幕，要的是“准实时”，用这点延迟换逐句对齐和术语控制是值得的。
+
+## 关键设计
+
+### 一个音源一路转写，不混音
+
+混音会让重叠发言糊在一起，也无法标注来源。[OpenAI 的建议](https://developers.openai.com/cookbook/examples/voice_solutions/realtime_translation_guide)同样是保持音轨分离。代价是转写费按音源数线性增长。
+
+### 断句：Silero VAD + 转写输出双保险
+
+`gpt-live-transcribe` [不支持服务端 VAD，要求客户端检测说话结束后 commit](https://developers.openai.com/api/docs/guides/realtime-transcription)。上一版用固定阈值的能量检测，放到共用麦上很脆弱：空调声可能一直高于阈值，离麦远的人可能一直低于阈值。
+
+- `app/static/js/live/vad.js`：[Silero VAD v6](https://github.com/snakers4/silero-vad/wiki/Quality-Metrics)（通过 [vad-web](https://github.com/ricky0123/vad) 在 AudioWorklet 里跑 WASM）。资产放在仓库里（约 13MB），不依赖 CDN。
+- `app/static/js/live/endpointer.js`：把概率帧变成断句事件。650ms 静音算说完；独白超过 14 秒在下一个小停顿切一刀，超过 28 秒强切。
+- 太短的声音（门响、敲桌）不提交，提交了可能[幻觉出一个词](https://www.datacamp.com/tutorial/gpt-live-transcribe-api)。
+- VAD 和转写互相兜底：VAD 没听到但转写在出字（人离麦太远），以出字停止作为断句依据；VAD 听到了却长时间没有输出，判定连接卡死并重建。Silero 加载失败退回自适应噪声底的能量检测；连能量检测都起不来时，只靠出字停止也能工作。
+
+### 翻译：只追加的子句 + 整轮定稿
 
 ```text
-浏览器音频采集
-  -> 1 路 Realtime Transcription WebRTC -> 权威原文
-  -> 双语模式：2 路 Realtime Translation WebRTC -> 两种目标语言
-  -> 单语模式：不创建 Translation session
+“这个方案我们讨论了很久，” ──切分──> 翻译 ──> 追加到另一栏（流式）
+“最后决定下周五发布。”     ──切分──> 翻译 ──> 接在后面，上文作为提示
+一轮说完（completed）       ────────> 整轮定稿 ──> 原位替换译文
 ```
 
-## 当前数据流
+- **只追加**：[AlignAtt4LLM（IWSLT 2026）](https://arxiv.org/abs/2606.03967)指出实际部署偏好只追加输出，反复重译半句会闪烁，还可能产生幻觉；[rma131/live-captions](https://github.com/rma131/live-captions) 观察到半句译文可能和整句意思相反。所以子句送出后不回改，整轮结束只定稿一次。
+- **切分优先级**（`chunker.py`）：句末标点 > 足够长时的逗号 > 太长强切 > 停顿太久。日语、韩语动词在句末，阈值更保守。
+- **翻译不阻塞转写**：翻译在线程池里跑（[CaptionMesh](https://github.com/mtabo/captionmesh) 记录过在转写循环里等翻译会饿死转写）。同一轮同一栏串行，翻译比说话慢时把待译子句合并成一次调用，不会积压。
+- **定稿按需**：只有一个子句且文本没变的短句不重译，来回对话里的“好的”不会闪一下。
+- **原文栏受保护**：定稿结果里的原文只能改术语，改写幅度过大就丢弃（`_accept_polish`）。
 
-### 1. 音频采集
+### 按语种归栏
 
-前端支持三种输入：
+`gpt-live-transcribe` [不返回检测语言](https://developers.openai.com/api/docs/guides/realtime-transcription)。`langs.py` 用脚本特征做零延迟判断：跨脚本语对（中/英、日/英）基本不会错；同脚本语对（英/法）退回停用词统计；中文里夹一两个英文词不算混说；真正混说或判断不了时，标记 `mixed`，两栏都由模型渲染。
 
-- 麦克风：`navigator.mediaDevices.getUserMedia`
-- 标签页音频：`navigator.mediaDevices.getDisplayMedia`
-- 应用 / 系统音频（macOS 采集器）：本机菜单栏程序 MeetingEZ Capture 用
-  ScreenCaptureKit 采集其他应用或整个系统的音频，经 `ws://127.0.0.1:17642` 下发
-  16kHz 单声道 Float32 PCM；前端 `local-collector-client.js` 用 AudioWorklet 环形缓冲
-  （`collector-pcm-worklet.js`，目标水位 200ms）把 PCM 重建成 MediaStream，汇入同一条
-  转写链路（可叠加本地麦克风混音）。采集器只管采集，应用选择等 UI 全在 web 端。
+### 跨音源去重
 
-特点：
+多个共用音源几乎必然串音：同一间会议室的两支麦、外放远端声音的会议室麦和直接采集的会议 App。
 
-- 单声道
-- 麦克风尽量关闭浏览器侧增强：
-  - `echoCancellation: false`
-  - `noiseSuppression: false`
-  - `autoGainControl: false`
+判断依据是“时间重叠 + 文本高度重合”（`dedupe.py`）。**藏掉真话比多一行重复严重得多**，所以两条都要满足：复述对方的话发生在对方说完之后，不算串音；文本要求按序出现的连续匹配块，比词袋相似度更难被常用词骗过。判断一直持续到定稿，判错了还能翻回来。
 
-### 2. 音量监测
+多音源时新发言先攒约 1 秒再显示，够判断是否重复，避免重复行闪现。单音源时没有这个延迟。重复内容也不会花钱翻译。
 
-前端单独创建一个 `AudioContext + AnalyserNode` 用于：
+### 术语表的三个作用点
 
-- 音量条显示
-- 麦克风测试
+1. **识别时**：canonical 和人员名作为 `keywords` 下发，项目背景作为 `prompt`。[官方建议和实测都显示二者结合效果最好](https://www.datacamp.com/tutorial/gpt-live-transcribe-api)。
+2. **上屏前**：已知别名（历史识别错误）确定性替换，零延迟、零成本。别名绝不作为 keywords 下发，那会强化错误拼写。大小写归一只用于不可能是普通单词的写法（`MeetingEZ`、`GPT6`），术语表里的 `Go`、`REST` 不会把普通的 go、rest 改掉。
+3. **翻译和定稿时**：术语进提示，处理音译类的未知错误，也保证译文写法一致。
 
-这条链路只负责 UI，不参与转写上行。
+### 长会议不断流
 
-### 3. Realtime 转写与翻译连接
+| 情况 | 处理 |
+|---|---|
+| session [60 分钟上限](https://developers.openai.com/api/docs/guides/realtime-conversations) | 到期前 5 分钟建好新连接，在一轮说完的边界切换，新连接清掉切换前听到的内容（不重复），旧连接排空最后一句（不丢失）。一直有人说话时最多等 30 秒，强制切一刀 |
+| `connectionState=disconnected` | 经常自愈，等 4 秒 |
+| `failed` / DataChannel 断开 | 立刻重连，不限次数，退避封顶 10 秒；断线时未定稿的内容按现有文本定稿 |
+| 静默卡死 | 持续有人说话但 25 秒没有输出就重建连接，翻倍退避（也可能只是音乐） |
+| key 失效、房间已结束 | 停止重试，显示错误 |
+| 完全收不到 completed | commit 后 8 秒按现有文本定稿 |
+| 服务重启 | 房间从 `data/live/<id>/` 恢复，观看者和音源端自动续上 |
 
-权威原文由 [`app/static/js/realtime-transcription.js`](/home/wengzhiwen/meetingEZ/app/static/js/realtime-transcription.js)
-管理：请求 `/api/realtime-session`，创建 `type: "transcription"` 的 WebRTC 会话，
-消费 `conversation.item.input_audio_transcription.delta/completed` 事件。会话携带项目
-`prompt`、已确认术语和人员名 `keywords`、语言提示。
+### 观看者：版本号而不是消息队列
 
-前端类：[`app/static/js/realtime-translation.js`](/home/wengzhiwen/meetingEZ/app/static/js/realtime-translation.js)
+Hub 里每次变化递增 `rev`，SSE 连接只记住“我看到哪个版本了”，有变化就取最新状态。慢客户端不会积压，也不需要给每个观看者维护缓冲，断线重连也是同一条路径。
 
-双语模式的翻译流程：
+Hub 在进程内存里，所以**只能单进程**（`gunicorn.conf.py`：1 worker、100 线程）。多 worker 会让音源和观看者落到不同进程彼此看不见，所以用文件锁把这种错误变成明确的 503，而不是静默的“字幕没出来”。一个观看设备占一个线程。
 
-1. 为第一语言和第二语言分别请求后端 `/api/realtime-translation-session`
-2. 获取两个 `client secret`
-3. 创建两路 `RTCPeerConnection`
-4. 将音频轨道加入 PeerConnection
-5. 创建 `oai-events` DataChannel
-6. 发送 SDP offer 到 OpenAI `/v1/realtime/translations/calls`
-7. 设置 answer SDP
-8. 等待 DataChannel 打开
+### 权限
 
-## OpenAI Translation Session 配置
+配置了 `ACCESS_CODE` 时，会议室的页面和接口都要先登录，和控制台同一道门，观看字幕也不例外。扫码进来的人输完访问码会回到原来的会议页。
 
-当前后端 session 创建逻辑在 [`app/routes.py`](/home/wengzhiwen/meetingEZ/app/routes.py)。
+在此之上，room id 不可猜测，用来观看；room key 单独生成，持有者才能接入音源，因为签发 client secret 会产生费用。key 进页面后立刻从地址栏去掉，直接分享地址栏就是只读链接。
 
-关键配置是目标语言、`gpt-realtime-translate` 和内部输入转写模型 `gpt-live-transcribe`。
+## 音频采集
 
-Translation session 的 `audio.input.transcription` **只接受 `model` 一个字段**：
-`prompt`、`keywords`、`languages`、`delay` 都会被以 400 `unknown_parameter` 拒绝（已实测）。
-术语表因此不在 realtime 层解决，改由 `/api/refine-transcript` 的后置文本校正补（见下）。
+| 音源 | API | 降噪 | 说明 |
+|---|---|---|---|
+| 会议室 / 桌面麦 | `getUserMedia` | `far_field` | 开启自动增益，离麦远的人音量低 |
+| 耳麦 | `getUserMedia` | `near_field` | 关闭自动增益 |
+| 标签页 | `getDisplayMedia` | 关闭 | 已经是干净的数字信号 |
+| 应用 / 系统音频 | macOS 采集器 | 关闭 | 见 `native-capture/README.md`，一台机器一条流 |
 
-## 前端状态机
+麦克风一律关闭浏览器降噪（服务端处理，避免处理两遍）。回声消除默认关闭，只在这台设备外放远端声音时由用户打开。
 
-Translation 前端分别维护 input/output 当前流；事件可能没有 `item_id`，
-因此使用 `item_id`、`response_id` 或本地流序号聚合，以 done/completed 或
-2.2 秒静音超时完成分段。独立 transcription 则按 `item_id` 维护 live/final 状态。
+## 成本
 
-## 转写与翻译链路
+按 1 小时、持续有人说话估算：
 
-- 页面始终创建一个 `RealtimeTranscription` 会话，它是唯一权威原文源。
-- 双语模式创建两个 `RealtimeTranslation` 会话；单语模式不创建。
-- 两路 `session.output_transcript.*` 分别进入右侧两个目标语言栏。
-- 后端通过 `/api/realtime-translation-session` 签发 translation client secret。
-- 前端通过 `/v1/realtime/translations/calls` 建立 WebRTC 连接。
-- Translation 的 input transcript 仅用于链路内部，不再写入原文栏。
-- Translation 事件不保证有 `item_id`，因此按当前流累积，以 done 或 2.2 秒静音兜底完成分段。
-- 结束会议时，transcription 提交末尾 turn，translation 发送 `session.close`，并在断开前等待最终事件。
-- 三栏独立分段、独立打时间标签、独立滚动；原文栏可隐藏。由于会议音频是混合流，没有说话人音轨边界，该模式不做说话人分离，也不在前端按脚本文字过滤原文。
+| 项目 | 单价 | 用量 | 费用 |
+|---|---|---|---|
+| `gpt-live-transcribe` | $0.017/分钟 | 每个音源 60 分钟 | $1.02/音源 |
+| `gpt-6-luna` Fast 档 | $0.20 / $1.00 每百万 token | 约 100 万输入、10 万输出（估算） | 约 $0.3 |
 
-## 当前 UI 架构
+用默认档翻译费用减半。翻译费用基本不受音源数影响，因为重复内容不翻译。
 
-页面由三部分组成：
+## 已知限制
 
-### 1. 全屏字幕区
+- **没有说话人标注。** [`gpt-live-transcribe` 不提供](https://developers.openai.com/api/docs/guides/realtime-transcription)。字幕只能标到音源，同一支麦下的不同人分不开。
+- **同一支麦的重叠发言**只能依赖模型本身，分开收音才能真正解决。
+- **去重是启发式的。** 串音质量很差时（远处的麦只听到只言片语）可能漏判，表现为多一行。
+- **延迟**约等于转写延迟 + 子句积累 + 翻译首字，预计 3~5 秒（尚未用真实 API 实测，用 `tools/live_smoke.py` 测）。
+- **其他设备用麦克风必须 HTTPS。** 观看不受限制。
 
-- 占满主视口
-- 支持单栏和双栏
-- 支持大字体显示
-
-### 2. 底部吸附工具栏
-
-包含：
-
-- 音量条
-- 状态/计时文本
-- 麦克风测试
-- 自动滚动
-- 下载
-- 清空
-- 设置入口
-- 单一开始/结束按钮
-
-### 3. 设置浮层
-
-包含：
-
-- API 测试
-- 连接状态
-- 音频源选择
-- 麦克风设备
-- 语言设置
-- 字体大小
-
-## 性能与调试
-
-### 前端日志
-
-当前会记录：
-
-- `speech started`
-- `first delta`
-- `transcript completed`
-- `translate completed`
-
-### 后端日志
-
-当前会记录：
-
-- session 创建耗时
-- 翻译请求收到时间
-- OpenAI 响应耗时
-- 翻译总耗时
-
-统一前缀为：
+## 文件
 
 ```text
-[perf]
+app/live/               后端：room（状态机 + Hub）、chunker、dedupe、langs、glossary、
+                        translator、openai_session、export、routes
+app/static/js/live/     前端：main、transcriber、endpointer、vad、capture、room-client、caption-view
+app/static/vendor/vad/  Silero VAD + onnxruntime-web
+templates/live*.html    设置页和会议页
+tests/                  test_live_core.py、test_live_client.mjs、e2e/
+tools/live_smoke.py     真实 API 验证
 ```
-
-## 已移除的旧设计
-
-下列内容已不再是当前 Web 端实现：
-
-- AudioWorklet 主转写链路
-- Web Worker WAV 编码
-- `/v1/audio/transcriptions` 分段上传
-- 浏览器保存 OpenAI API Key
-- 前端直连翻译模型
-- 旧的顶部控制面板 + 侧边设置栏布局
-
-这些文件或文档可能仍保留历史记录，但不代表当前运行路径。
-
-## 术语校正后置链路
-
-独立 transcription session 已直接接收术语 keywords；Translation session 不接受
-这些字段，因此定格的原文和译文仍统一经过后置文本校正作为兜底：
-
-```
-realtime 条目定格
-  -> enqueueRefine(entry, text)      前端队列，攒够 8 条或静默 1.2 秒
-  -> POST /api/refine-transcript     批量提交，最多 2 个并发
-  -> gpt-5.6-luna (effort=high)      按 keywords 纠错，只返回改动过的片段
-  -> applyRefineResults()            按 entry.id 原位替换 + 重绘
-```
-
-设计取舍：
-
-- **先显示后修正。** realtime 字幕不等校正，立刻上屏；校正是"追加改进"，
-  失败或超时只是保持原样，不产生任何用户可见的错误。
-- **只改术语，不改语义。** system prompt 明确禁止改写、增删、调整语序和翻译，
-  拿不准就原样返回。后端再以文本比对二次过滤，避免模型自作主张的润色被写回。
-- **原文条目和译文条目的落点不同。** 原文是结构化条目，写入 `correctedTranscript`
-  （`getDisplayTranscriptText()` 优先取它）；译文是普通条目，直接改 `text`。
-- **入队只做一次。** 条目上打 `_refineQueued` 标记，避免重复提交和重复计费。

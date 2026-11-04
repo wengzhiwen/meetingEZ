@@ -1,3 +1,15 @@
+2026-11-04 实时字幕重写：多音源房间 + 文本翻译
+- **架构**：从“同一路混音喂给 1 路转写 + 2 路 `gpt-realtime-translate`”改为“每个音源 1 路 `gpt-live-transcribe`，服务端统一翻译和分发”。详见 `docs/AUDIO_ARCHITECTURE.md`
+- **两种语言逐句对齐**：两栏都由同一个 segment 产出。`gpt-realtime-translate` 对已是目标语言的语音可能完全静默，且事件没有轮次边界，分开跑的三路无法对齐
+- **多音源、多观看者**：房间可接入多台设备的多个音源，观看者打开链接或扫码即可（配置了 `ACCESS_CODE` 时要先输入访问码），经 SSE 推送
+- **跨音源去重**：同一句话被多个音源听到时只显示一次
+- **术语表控制翻译**：`gpt-realtime-translate` 不支持术语表，现在译文直接受术语约束；已知别名在上屏前确定性替换
+- **断句改用 Silero VAD v6**（浏览器 WASM），能量检测降为兜底；转写出字停止也可以触发断句
+- **长会议不断流**：session 到 60 分钟上限前先建新连接再切换；重连不限次数；检测静默卡死
+- **移除**：`realtime-translation.js`、`/api/realtime-translation-session`、`/api/translate`、`/api/refine-transcript`、`/api/test-connection`；`REALTIME_TRANSLATION_*`、`REFINE_*`、`TRANSLATION_*` 配置
+- **移除本地 Qwen3-ASR 引擎和本地翻译**（`local-asr-client.js`、`local-translate-client.js`、`LOCAL_ASR_BASE_URL`），可从 git 历史恢复
+- **部署变化**：实时房间只能跑在单进程（`gunicorn run:app`，读取 `gunicorn.conf.py`），多 worker 会明确报错
+
 2026-08-08 已知成员不再进入术语/背景建议
 - **人员角色注入分析 prompt**：`_project.json` 团队名单（姓名/昵称/职位）通过 `people_info` 参数传入分析 prompt（该参数此前一直闲置），prompt 明确禁止对已知成员再提术语建议或待解释问题
 - **确定性后置过滤**：新增 `ProjectConfig.matches_known_person()`，姓名/昵称双向包含匹配、职位精确匹配；术语建议按 `canonical`、待解释问题按 `topic` 在写入前过滤，过滤数量在 CLI 输出中提示
