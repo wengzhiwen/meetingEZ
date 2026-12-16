@@ -4,13 +4,16 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>开始实时会议 · MeetingEZ</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/live.css') }}?v=20261104a">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/live.css') }}?v=20261216a">
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='logo.svg') }}">
 </head>
 <body class="lv-setup-body">
     <main class="lv-setup">
+        <nav class="lv-setup-nav">
+            <a href="{{ back_url }}" class="lv-btn lv-btn-quiet lv-back"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>返回控制台</span></a>
+        </nav>
         <header class="lv-setup-head">
-            <a href="{{ url_for('main.index') }}" class="lv-logo" aria-label="返回控制台">
+            <a href="{{ back_url }}" class="lv-logo" aria-label="返回控制台">
                 <img src="{{ url_for('static', filename='logo.svg') }}" alt="">
             </a>
             <div>
@@ -60,6 +63,6 @@
             <button id="setupSubmit" type="submit" class="lv-btn lv-btn-primary lv-btn-wide">进入会议室</button>
         </form>
     </main>
-    <script type="module" src="{{ url_for('static', filename='js/live/setup.js') }}?v=20261104a"></script>
+    <script type="module" src="{{ url_for('static', filename='js/live/setup.js') }}?v=20261216a"></script>
 </body>
 </html>

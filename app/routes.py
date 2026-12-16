@@ -28,7 +28,7 @@ from meeting_agent.glossary import GlossaryManager
 from meeting_agent.glossary.context_manager import ContextManager as BackgroundContextManager
 from meeting_agent.scanner import MeetingScanner
 from app.live.langs import normalize_language
-from app.live.routes import language_options
+from app.live.routes import console_url, language_options
 
 main_bp = Blueprint('main', __name__)
 MEETING_TYPE_OPTIONS = [
@@ -251,6 +251,7 @@ def realtime():
         access_protected=bool(os.getenv('ACCESS_CODE', '').strip()),
         project_options=workspace_project_options,
         project_id=project_id,
+        back_url=console_url(project_id),
         meeting_dir=(request.args.get('meeting') or '').strip(),
         meeting_title=(request.args.get('meetingTitle') or '').strip(),
         language_options=language_options(),

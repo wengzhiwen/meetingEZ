@@ -38,20 +38,32 @@ export async function captureMicrophone(options) {
 }
 
 export async function captureTab() {
+    // 选完标签页后浏览器默认会跳到那个标签页。留在字幕页，接着接入麦克风更顺手。
+    const controller = typeof CaptureController === 'function' ? new CaptureController() : null;
     let display;
     try {
         display = await navigator.mediaDevices.getDisplayMedia({
-            video: true,
+            // 只要声音，但浏览器要求同时请求画面，拿到后立刻停掉。
+            video: { displaySurface: 'browser' },
             audio: {
                 echoCancellation: false,
                 noiseSuppression: false,
-                autoGainControl: false
-            }
+                autoGainControl: false,
+                // 会议的声音要照常在这台设备上播放，不能因为采集把它静音。
+                suppressLocalAudioPlayback: false
+            },
+            // 选字幕页自己没有意义。
+            selfBrowserSurface: 'exclude',
+            ...(controller ? { controller } : {})
         });
     } catch (error) {
         if (error.name === 'NotAllowedError') throw new Error('已取消共享');
         throw error;
     }
+    try {
+        // 必须在拿到流的同一个任务里调用，晚了浏览器就按默认切过去了。
+        controller?.setFocusBehavior?.('no-focus-change');
+    } catch (error) { /* 选的是整个屏幕时不支持，不影响采集 */ }
     const track = display.getAudioTracks()[0];
     display.getVideoTracks().forEach((video) => video.stop());
     if (!track) {

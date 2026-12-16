@@ -324,6 +324,145 @@ def test_two_sources_cross_talk(browser, harness, shots):
     second_ctx.close()
 
 
+# 无头浏览器弹不出标签页选择框。用 getUserMedia 的假音频加一条画布画面冒充“选中的
+# 标签页”，getDisplayMedia 之后的路径（停掉画面、两路管线并存）都是真的。
+TAB_CAPTURE_STUB = """
+(() => {
+    window.__displayCalls = [];
+    window.__contexts = [];
+    window.__cancelNextShare = false;
+    const Original = window.AudioContext;
+    window.AudioContext = class extends Original {
+        constructor(...args) {
+            super(...args);
+            window.__contexts.push(this);
+        }
+    };
+    navigator.mediaDevices.getDisplayMedia = async (constraints) => {
+        window.__displayCalls.push({
+            video: constraints.video,
+            audio: constraints.audio,
+            selfBrowserSurface: constraints.selfBrowserSurface,
+            hasController: Boolean(constraints.controller),
+        });
+        if (window.__cancelNextShare) {
+            window.__cancelNextShare = false;
+            throw new DOMException('Permission denied', 'NotAllowedError');
+        }
+        const audio = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = 2;
+        canvas.height = 2;
+        canvas.getContext('2d').fillRect(0, 0, 2, 2);
+        window.__displayVideo = canvas.captureStream(1).getVideoTracks()[0];
+        return new MediaStream([window.__displayVideo, ...audio.getAudioTracks()]);
+    };
+})();
+"""
+
+
+def choose_kind(page, kind):
+    page.click(f'.lv-choice label:has(input[value="{kind}"])')
+
+
+def test_tab_and_mic_on_one_page(browser, harness, shots):
+    """同一个页面同时采集会议标签页和本机麦克风，两路并存、互不干扰，然后返回控制台。"""
+    context = browser.new_context(locale='zh-CN',
+                                  viewport={
+                                      'width': 1280,
+                                      'height': 800
+                                  })
+    context.add_init_script(TAB_CAPTURE_STUB)
+    page = context.new_page()
+    errors = []
+    page.on('pageerror', lambda exc: errors.append(str(exc)))
+    dialogs = []
+
+    def on_dialog(dialog):
+        dialogs.append(dialog.type)
+        dialog.accept()
+
+    page.on('dialog', on_dialog)
+    url = create_room(page, harness.base, title='线上线下周会')
+    room_id = url.rsplit('/', 1)[-1]
+    assert page.is_visible('#btnBack'), '主持人应当看到返回按钮'
+    assert page.get_attribute('#btnBack', 'href') == '/', '快速会议回控制台首页'
+
+    # 取消共享：没登记成音源，已经创建的 AudioContext 要关掉。
+    choose_kind(page, 'tab')
+    page.evaluate('window.__cancelNextShare = true')
+    page.click('#btnAddSource')
+    page.wait_for_selector('#sourceError:not([hidden])')
+    assert page.evaluate("window.__contexts.every((ctx) => ctx.state === 'closed')"), \
+        '取消共享后 AudioContext 应当关闭'
+    assert not page.evaluate("document.querySelectorAll('.lv-source-row').length")
+
+    harness.fake.cross_talk = True
+    page.fill('#sourceLabel', '线上')
+    page.click('#btnAddSource')
+    page.wait_for_selector('#panelSources[hidden]', state='attached', timeout=30000)
+    call = page.evaluate('window.__displayCalls.at(-1)')
+    assert call['selfBrowserSurface'] == 'exclude', call
+    assert call['audio']['suppressLocalAudioPlayback'] is False, call
+    assert call['video'] == {'displaySurface': 'browser'}, call
+    assert call['hasController'], call
+    assert page.evaluate("window.__displayVideo.readyState") == 'ended', '画面应当立刻停掉'
+    assert '麦克风' in page.inner_text('#toast'), page.inner_text('#toast')
+
+    # 再接麦克风：表单已经切到麦克风，回声消除默认打开。
+    page.click('#btnSources')
+    assert page.is_checked('input[name="sourceKind"][value="mic"]')
+    assert page.is_checked('#micEcho'), '同一台设备在采集标签页时应默认开启回声消除'
+    assert page.is_visible('#micEchoHint')
+    page.select_option('#micPreset', 'headset')
+    assert not page.is_checked('#micEcho'), '耳麦不需要回声消除'
+    page.select_option('#micPreset', 'room')
+    connect_mic(page, '会议室')
+    page.wait_for_selector('#panelSources[hidden]', state='attached', timeout=30000)
+    page.wait_for_function("""() => document.querySelectorAll(
+            '.lv-pill[data-status="listening"], .lv-pill[data-status="speaking"]').length === 2""",
+                           timeout=30000)
+    assert len(harness.fake.active_sessions()) >= 2
+
+    final = wait_rows(page, 3)
+    page.wait_for_timeout(1000)
+    current = rows(page)
+    texts = [row['lanes'][0] + row['lanes'][1] for row in current if not row['live']]
+    assert len(texts) == len(
+        set(texts)), f'重复的字幕: {json.dumps(current, ensure_ascii=False)}'
+    for row in final:
+        assert_bilingual(row)
+    labels = page.evaluate(
+        "[...document.querySelectorAll('.lv-source-row strong')].map((n) => n.textContent)"
+    )
+    assert sorted(labels) == ['会议室', '线上'], labels
+    if shots:
+        page.screenshot(path=f'{shots}/desktop-tab-and-mic.png')
+
+    # 只看字幕的人没有返回按钮。
+    viewer_ctx = browser.new_context(locale='zh-CN')
+    viewer = viewer_ctx.new_page()
+    viewer.goto(url)
+    viewer.wait_for_function("document.title.startsWith('线上线下周会')")
+    assert not viewer.is_visible('#btnBack')
+    viewer_ctx.close()
+
+    # 返回：确认一次，两个音源正常停掉，会议不结束。
+    page.click('#btnBack')
+    page.wait_for_url(f'{harness.base}/', timeout=30000)
+    assert dialogs == ['confirm'], dialogs
+    with urllib.request.urlopen(f'{harness.base}/api/live/rooms/{room_id}') as response:
+        snapshot = json.loads(response.read())
+    assert snapshot['state']['status'] == 'open', snapshot['state']['status']
+    assert all(source['stopped'] for source in snapshot['state']['sources']), \
+        snapshot['state']['sources']
+    assert not errors, errors
+    harness.fake.cross_talk = False
+    context.close()
+
+
 def test_session_rotation(browser, harness):
     """session 接近 60 分钟上限：先建新连接，再切过去，字幕不中断、不重复。"""
     context = browser.new_context(locale='zh-CN')
@@ -484,6 +623,8 @@ def main():
                      }), harness, args.shots)),
                 ('two_sources_cross_talk',
                  lambda: test_two_sources_cross_talk(browser, harness, args.shots)),
+                ('tab_and_mic_on_one_page',
+                 lambda: test_tab_and_mic_on_one_page(browser, harness, args.shots)),
                 ('session_rotation', lambda: test_session_rotation(browser, harness)),
                 ('reconnect_after_connection_loss',
                  lambda: test_reconnect_after_connection_loss(browser, harness)),

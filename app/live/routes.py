@@ -16,6 +16,7 @@ from pathlib import Path
 import threading
 import time
 from typing import Optional
+from urllib.parse import quote
 
 from flask import (Blueprint, Response, abort, current_app, jsonify, redirect,
                    render_template, request, session, stream_with_context, url_for)
@@ -129,12 +130,21 @@ def _handle_openai_error(exc):
 # ---- 页面 ----
 
 
+def console_url(project_id: str = '') -> str:
+    """离开会议室回到哪里：项目会议回到该项目的会议列表，其他回控制台首页。"""
+    base = url_for('main.index')
+    if not project_id or project_id == NO_PROJECT_ID:
+        return base
+    return f"{base}#project/{quote(project_id, safe='')}/meetings"
+
+
 @live_bp.route('/live/<room_id>')
 def live_page(room_id):
     """会议字幕页。带有效 k 时是可以添加音源的贡献者视图，否则是只读观看。"""
     room = _room_or_404(room_id)
     return render_template('live.html',
                            room_id=room.id,
+                           back_url=console_url(room.project_id),
                            access_protected=bool(os.getenv('ACCESS_CODE', '').strip()))
 
 

@@ -5,12 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="robots" content="noindex">
     <title>实时会议 · MeetingEZ</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/live.css') }}?v=20261104a">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/live.css') }}?v=20261216a">
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='logo.svg') }}">
 </head>
 <body class="lv-page" data-room="{{ room_id }}">
     <header class="lv-bar">
         <div class="lv-heading">
+            <a id="btnBack" class="lv-btn lv-btn-quiet lv-back" href="{{ back_url }}" aria-label="返回控制台" data-i18n-aria="backToConsole" hidden><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="back">返回</span></a>
             <h1 id="roomTitle">实时会议</h1>
             <time id="roomClock" class="lv-clock"></time>
         </div>
@@ -74,10 +75,12 @@
                     <input type="checkbox" id="micEcho">
                     <span data-i18n="echo">这台设备正在外放远端的声音（开启回声消除）</span>
                 </label>
+                <p id="micEchoHint" class="lv-help" data-i18n="echoAuto" hidden>这台设备正在采集标签页音频，会议声音多半在外放，已默认开启回声消除，麦克风只收现场的声音。戴耳机时可以关掉。</p>
             </div>
 
             <div id="fieldsTab" class="lv-fields" hidden>
                 <p class="lv-help" data-i18n="tabHint">点击接入后，在浏览器弹窗里选择会议所在的标签页，并勾选“共享标签页音频”。适合网页版会议。</p>
+                <p class="lv-help" data-i18n="tabNeedsMic">标签页里只有线上其他人的声音。这台设备旁边有人发言（包括你自己），请再接入一个麦克风，两个音源可以同时工作。</p>
             </div>
 
             <div id="fieldsApp" class="lv-fields" hidden>
@@ -152,7 +155,7 @@
         <button id="btnFullscreen" type="button" class="lv-btn lv-btn-wide" data-i18n="fullscreen">全屏</button>
     </aside>
 
-    <script src="{{ url_for('static', filename='js/local-collector-client.js') }}?v=20261104a"></script>
-    <script type="module" src="{{ url_for('static', filename='js/live/main.js') }}?v=20261104a"></script>
+    <script src="{{ url_for('static', filename='js/local-collector-client.js') }}?v=20261216a"></script>
+    <script type="module" src="{{ url_for('static', filename='js/live/main.js') }}?v=20261216a"></script>
 </body>
 </html>

@@ -108,7 +108,7 @@ body {
     border-bottom: 1px solid var(--line);
 }
 
-.lv-heading { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.lv-heading { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .lv-heading h1 {
     overflow: hidden;
     font-size: 15px;
@@ -117,6 +117,9 @@ body {
     white-space: nowrap;
 }
 .lv-clock { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.lv-back { flex: none; gap: 4px; margin-left: -10px; padding: 0 10px 0 6px; }
+.lv-back:hover { color: var(--text); }
+.lv-back svg { flex: none; }
 
 .lv-pills {
     display: flex;
@@ -383,6 +386,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 
 .lv-setup-body { display: flex; justify-content: center; padding: 8vh 16px 40px; }
 .lv-setup { width: min(520px, 100%); }
+.lv-setup-nav { margin: -8px 0 16px; }
 .lv-setup-head { display: flex; gap: 14px; margin-bottom: 28px; }
 .lv-setup-head h1 { font-size: 22px; font-weight: 600; }
 .lv-setup-head p { margin-top: 4px; color: var(--muted); }

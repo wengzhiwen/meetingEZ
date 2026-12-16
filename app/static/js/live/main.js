@@ -54,13 +54,14 @@ let canContribute = false;
 // ---- 提示 ----
 
 let toastTimer = null;
-function toast(message, kind = 'info') {
+function toast(message, kind = 'info', durationMs = 0) {
     const node = $('toast');
     node.textContent = message;
     node.dataset.kind = kind;
     node.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { node.hidden = true; }, kind === 'error' ? 8000 : 3500);
+    const duration = durationMs || (kind === 'error' ? 8000 : 3500);
+    toastTimer = setTimeout(() => { node.hidden = true; }, duration);
 }
 
 // ---- 面板 ----
@@ -71,7 +72,10 @@ function openPanel(id) {
     });
     $('panelBackdrop').hidden = !id;
     if (id === 'panelShare') renderShare();
-    if (id === 'panelSources') void refreshMicrophones();
+    if (id === 'panelSources') {
+        void refreshMicrophones();
+        suggestEchoCancellation();
+    }
 }
 
 // ---- 显示偏好 ----
@@ -135,6 +139,8 @@ function renderHeader() {
     renderViewToggle();
     const ended = state.status === 'ended';
     $('endedBanner').hidden = !ended;
+    // 控制台是主持人的工具，扫码观看的人用不到。
+    $('btnBack').hidden = !canContribute;
     $('btnSources').hidden = !canContribute || ended;
     $('btnEnd').hidden = !canContribute || ended;
 }
@@ -266,9 +272,26 @@ function renderSourceForm() {
     $('fieldsMic').hidden = kind !== 'mic';
     $('fieldsTab').hidden = kind !== 'tab';
     $('fieldsApp').hidden = kind !== 'app';
+    if (kind === 'mic') suggestEchoCancellation();
     if (kind === 'app') {
         collector.probe().catch(() => renderCollector());
     }
+}
+
+/**
+ * 这台设备在采集标签页时，会议的声音多半正从它的扬声器外放，麦克风会再录一遍。
+ * Chrome 的回声消除会减掉浏览器自己播放的声音，麦克风就只剩现场的人；漏掉的部分
+ * 还有服务端去重兜底。用户自己动过这个勾选就不再替他改。
+ */
+function suggestEchoCancellation() {
+    const box = $('micEcho');
+    if (box.dataset.touched) {
+        $('micEchoHint').hidden = true;
+        return;
+    }
+    const tabHere = [...localSources.values()].some((entry) => entry.kind === 'tab');
+    box.checked = tabHere && $('micPreset').value === 'room';
+    $('micEchoHint').hidden = !box.checked;
 }
 
 function renderCollector() {
@@ -342,11 +365,13 @@ async function addLocalSource(event) {
     button.disabled = true;
     $('sourceError').hidden = true;
     let entry = null;
+    let audioContext = null;
+    let capture = null;
     try {
         // 必须在用户手势内创建，否则 AudioContext 会被自动播放策略挂起。
-        const audioContext = new AudioContext();
+        audioContext = new AudioContext();
         await audioContext.resume();
-        const capture = await acquireCapture(kind, (reason) => {
+        capture = await acquireCapture(kind, (reason) => {
             if (entry) void stopLocalSource(entry.id, `采集已停止：${reason}`);
         });
         const { id } = await client.addSource({ label, kind, preset });
@@ -393,12 +418,27 @@ async function addLocalSource(event) {
         await entry.pipeline.start();
         $('sourceLabel').value = '';
         openPanel(null);
-        toast(t('connectedToast', { label }));
+        const micHere = [...localSources.values()].some((item) => item.kind === 'mic');
+        if (kind === 'tab' && !micHere) {
+            // 标签页里只有线上其他人的声音。下次打开面板直接就是麦克风，回声消除也备好了。
+            document.querySelector('input[name="sourceKind"][value="mic"]').checked = true;
+            renderSourceForm();
+            toast(t('tabConnectedToast', { label }), 'info', 8000);
+        } else {
+            toast(t('connectedToast', { label }));
+        }
     } catch (error) {
         console.error('添加音源失败', error);
         $('sourceError').textContent = describeCaptureError(error);
         $('sourceError').hidden = false;
-        if (entry) await stopLocalSource(entry.id);
+        if (entry) {
+            await stopLocalSource(entry.id);
+        } else {
+            // 还没登记成音源就失败了（取消共享、会议已结束、音源数到上限）：采集到的
+            // 麦克风或标签页要放掉，否则浏览器会一直显示正在录音。
+            await capture?.stop();
+            try { await audioContext?.close(); } catch (closeError) { /* 已关闭 */ }
+        }
     } finally {
         button.disabled = false;
     }
@@ -483,6 +523,25 @@ function animateMeters() {
     requestAnimationFrame(animateMeters);
 }
 
+// ---- 离开 ----
+
+/**
+ * 返回控制台。这台设备上还有音源时先确认，再把它们正常停掉：最后一句能定稿，其他人
+ * 也立刻看到它们下线。会议本身不结束。新标签页打开链接时不用管，这个页面还在。
+ */
+async function leaveRoom(event) {
+    if (!localSources.size || event.button !== 0
+            || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+    }
+    event.preventDefault();
+    const target = event.currentTarget.href;
+    // eslint-disable-next-line no-alert
+    if (!window.confirm(t('leaveConfirm', { count: localSources.size }))) return;
+    await Promise.allSettled([...localSources.keys()].map((id) => stopLocalSource(id)));
+    location.assign(target);
+}
+
 // ---- 结束 ----
 
 async function endMeeting() {
@@ -507,6 +566,7 @@ function bindEvents() {
     $('btnShare').addEventListener('click', () => openPanel('panelShare'));
     $('btnDisplay').addEventListener('click', () => openPanel('panelDisplay'));
     $('btnEnd').addEventListener('click', () => void endMeeting());
+    $('btnBack').addEventListener('click', (event) => void leaveRoom(event));
     $('panelBackdrop').addEventListener('click', () => openPanel(null));
     document.querySelectorAll('[data-close-panel]').forEach((button) => {
         button.addEventListener('click', () => openPanel(null));
@@ -518,6 +578,11 @@ function bindEvents() {
     $('sourceForm').addEventListener('submit', addLocalSource);
     document.querySelectorAll('input[name="sourceKind"]').forEach((radio) => {
         radio.addEventListener('change', renderSourceForm);
+    });
+    $('micPreset').addEventListener('change', suggestEchoCancellation);
+    $('micEcho').addEventListener('change', () => {
+        $('micEcho').dataset.touched = '1';
+        $('micEchoHint').hidden = true;
     });
     $('collectorSystem').addEventListener('change', renderCollector);
     $('collectorRefresh').addEventListener('click', () => {
@@ -580,6 +645,7 @@ async function main() {
     } catch (error) {
         console.error(error);
         toast(t('loadFailed', { message: error.message }), 'error');
+        $('btnBack').hidden = !client.key;
         return;
     }
     client.subscribe(since, onUpdate, onConnection);
